@@ -30,10 +30,12 @@ def dummy_system_info(tmp_path):
 
 def test_crypto_password_not_in_argv(tmp_path):
     """(1) encrypt_archive ve decrypt_archive subprocess argv içinde parolayı içermemelidir."""
-    src_file = tmp_path / "secret.txt"
-    src_file.write_text("gizli veri", encoding="utf-8")
-    enc_file = tmp_path / "secret.txt.enc"
-    dec_file = tmp_path / "secret_dec.txt"
+    import gzip
+    src_file = tmp_path / "secret.txt.gz"
+    # Çözme, çıktının arşiv imzası taşıdığını da denetler: içerik gerçek bir gzip akışıdır
+    src_file.write_bytes(gzip.compress("gizli veri".encode("utf-8")))
+    enc_file = tmp_path / "secret.txt.gz.enc"
+    dec_file = tmp_path / "secret_dec.txt.gz"
     pwd = "MySuperSecretPassword_12345!"
 
     captured_cmds = []
@@ -52,7 +54,7 @@ def test_crypto_password_not_in_argv(tmp_path):
         for arg in cmd:
             assert pwd not in arg, f"Parola argv içinde bulundu: {arg}"
 
-    assert dec_file.read_text(encoding="utf-8") == "gizli veri"
+    assert gzip.decompress(dec_file.read_bytes()).decode("utf-8") == "gizli veri"
 
 
 def test_encrypted_manifest_read_streaming_and_base_password(dummy_system_info, tmp_path):

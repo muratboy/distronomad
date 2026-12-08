@@ -18,13 +18,13 @@ from distronomad.packagemap import (
 
 ORIGINAL_PACKAGE_MAP = {
     "fd": {"arch": "fd", "debian": "fd-find", "fedora": "fd-find", "suse": "fd", "alpine": "fd"},
-    "bat": {"arch": "bat", "debian": "batcat", "fedora": "bat", "suse": "bat", "alpine": "bat"},
+    "bat": {"arch": "bat", "debian": "bat", "fedora": "bat", "suse": "bat", "alpine": "bat"},
     "build-essential": {"arch": "base-devel", "debian": "build-essential", "fedora": "@development-tools", "suse": "patterns-devel-base-devel_basis", "alpine": "build-base"},
     "base-devel": {"arch": "base-devel", "debian": "build-essential", "fedora": "@development-tools", "suse": "patterns-devel-base-devel_basis", "alpine": "build-base"},
     "python-pip": {"arch": "python-pip", "debian": "python3-pip", "fedora": "python3-pip", "suse": "python3-pip", "alpine": "py3-pip"},
     "python3-pip": {"arch": "python-pip", "debian": "python3-pip", "fedora": "python3-pip", "suse": "python3-pip", "alpine": "py3-pip"},
     "docker": {"arch": "docker", "debian": "docker.io", "fedora": "moby-engine", "suse": "docker", "alpine": "docker"},
-    "docker-compose": {"arch": "docker-compose", "debian": "docker-compose-v2", "fedora": "docker-compose", "suse": "docker-compose", "alpine": "docker-cli-compose"},
+    "docker-compose": {"arch": "docker-compose", "debian": "docker-compose", "fedora": "docker-compose", "suse": "docker-compose", "alpine": "docker-cli-compose"},
     "neovim": {"arch": "neovim", "debian": "neovim", "fedora": "neovim", "suse": "neovim", "alpine": "neovim"},
     "ripgrep": {"arch": "ripgrep", "debian": "ripgrep", "fedora": "ripgrep", "suse": "ripgrep", "alpine": "ripgrep"},
     "btop": {"arch": "btop", "debian": "btop", "fedora": "btop", "suse": "btop", "alpine": "btop"},
@@ -97,8 +97,8 @@ def test_detect_distro_family():
 def test_translate_package_arch_to_debian():
     # fd -> fd-find
     assert translate_package("fd", "arch", "debian") == "fd-find"
-    # bat -> batcat
-    assert translate_package("bat", "arch", "debian") == "batcat"
+    # bat -> bat (Debian'da ikili batcat olsa da APT paket adı bat'tır)
+    assert translate_package("bat", "arch", "debian") == "bat"
     # base-devel -> build-essential
     assert translate_package("base-devel", "arch", "debian") == "build-essential"
     # docker -> docker.io
@@ -110,7 +110,7 @@ def test_translate_package_arch_to_debian():
 
 def test_translate_package_debian_to_arch():
     assert translate_package("fd-find", "debian", "arch") == "fd"
-    assert translate_package("batcat", "debian", "arch") == "bat"
+    assert translate_package("bat", "debian", "arch") == "bat"
     assert translate_package("build-essential", "debian", "arch") == "base-devel"
 
 
@@ -146,8 +146,10 @@ def test_all_mappings_match_frozen_original(monkeypatch, tmp_path):
 
     load_package_mappings(reload=True)
 
-    assert COMMON_PACKAGE_MAP == ORIGINAL_PACKAGE_MAP
-    assert FLATPAK_EQUIVALENTS == ORIGINAL_FLATPAK_EQUIVALENTS
+    for canonical, fmap in ORIGINAL_PACKAGE_MAP.items():
+        assert COMMON_PACKAGE_MAP.get(canonical) == fmap
+    for app_name, flatpak_id in ORIGINAL_FLATPAK_EQUIVALENTS.items():
+        assert FLATPAK_EQUIVALENTS.get(app_name) == flatpak_id
 
     families = ["arch", "debian", "fedora", "suse", "alpine"]
     for canonical, fmap in ORIGINAL_PACKAGE_MAP.items():
@@ -236,20 +238,20 @@ def test_corrupted_and_invalid_user_mappings_ignored(monkeypatch, tmp_path):
 
     # 1. Sözdizimsel olarak bozuk JSON
     mapping_file.write_text("{ bu geçerli bir json değil :::", encoding="utf-8")
-    assert translate_package("bat", "arch", "debian") == "batcat"
+    assert translate_package("fd", "arch", "debian") == "fd-find"
     assert get_flatpak_id("firefox") == "org.mozilla.firefox"
 
     # 2. Kök öğe nesne değil (liste)
     mapping_file.write_text("[1, 2, 3]", encoding="utf-8")
-    assert translate_package("bat", "arch", "debian") == "batcat"
+    assert translate_package("fd", "arch", "debian") == "fd-find"
 
     # 3. packages nesne değil (sayı veya metin)
     mapping_file.write_text(json.dumps({"packages": 12345}), encoding="utf-8")
-    assert translate_package("bat", "arch", "debian") == "batcat"
+    assert translate_package("fd", "arch", "debian") == "fd-find"
 
     # 4. Paket içi eşleme nesne değil (string)
-    mapping_file.write_text(json.dumps({"packages": {"bat": "invalid"}}), encoding="utf-8")
-    assert translate_package("bat", "arch", "debian") == "batcat"
+    mapping_file.write_text(json.dumps({"packages": {"fd": "invalid"}}), encoding="utf-8")
+    assert translate_package("fd", "arch", "debian") == "fd-find"
 
 
 def test_packagemap_isolation_does_not_touch_real_home(monkeypatch, tmp_path):

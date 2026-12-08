@@ -4,6 +4,8 @@ DistroNomad - Etkileşimli Modallar (Dosya Seçici, Parola, Diff Viewer, Rollbac
 """
 
 from __future__ import annotations
+import getpass
+import os
 from pathlib import Path
 from typing import Optional, List, Dict, Any
 
@@ -29,6 +31,50 @@ from distronomad.automation import get_timer_status
 from distronomad.i18n import t
 from distronomad.diff_utils import compute_file_diff
 
+
+
+def _resolve_media_dir() -> Optional[Path]:
+    """Arch/Fedora/openSUSE (/run/media/$USER) ve Debian/Ubuntu (/media/$USER) bağlama dizinlerini bulur."""
+    user = os.environ.get("USER") or ""
+    if not user:
+        try:
+            user = getpass.getuser()
+        except Exception:
+            user = ""
+    candidates: List[Path] = []
+    if user:
+        candidates.extend([Path("/run/media") / user, Path("/media") / user])
+    candidates.extend([Path("/run/media"), Path("/media")])
+    for cand in candidates:
+        try:
+            if cand.exists() and cand.is_dir():
+                return cand
+        except OSError:
+            continue
+    return None
+
+
+def _resolve_documents_dir() -> Path:
+    """XDG_DOCUMENTS_DIR, Documents veya Belgeler klasörünü bulur."""
+    home = Path.home()
+    user_dirs = Path(os.environ.get("XDG_CONFIG_HOME") or (home / ".config")) / "user-dirs.dirs"
+    if user_dirs.exists():
+        try:
+            for line in user_dirs.read_text(encoding="utf-8", errors="ignore").splitlines():
+                line = line.strip()
+                if line.startswith("XDG_DOCUMENTS_DIR="):
+                    raw = line.split("=", 1)[1].strip().strip('"').strip("'")
+                    expanded = raw.replace("$HOME", str(home))
+                    cand = Path(expanded)
+                    if cand.exists() and cand.is_dir():
+                        return cand
+        except OSError:
+            pass
+    for name in ("Documents", "Belgeler"):
+        cand = home / name
+        if cand.exists() and cand.is_dir():
+            return cand
+    return home
 
 
 class FilePickerModal(ModalScreen[Optional[Path]]):
@@ -100,18 +146,14 @@ class FilePickerModal(ModalScreen[Optional[Path]]):
             self._update_selected_label()
 
         elif btn_id == "btn-sc-docs":
-            docs = Path.home() / "Documents"
-            if not docs.exists():
-                docs = Path.home() / "Belgeler"
-            if not docs.exists():
-                docs = Path.home()
+            docs = _resolve_documents_dir()
             tree.path = docs
             self.selected_path = docs
             self._update_selected_label()
 
         elif btn_id == "btn-sc-media":
-            media = Path("/media")
-            if media.exists():
+            media = _resolve_media_dir()
+            if media is not None:
                 tree.path = media
                 self.selected_path = media
                 self._update_selected_label()
@@ -157,14 +199,14 @@ class PasswordModal(ModalScreen[Optional[str]]):
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
         if event.button.id == "btn-pwd-confirm":
-            pwd = self.query_one("#pwd-input", Input).value.strip()
-            self.dismiss(pwd if pwd else None)
+            raw = self.query_one("#pwd-input", Input).value
+            self.dismiss(raw if raw.strip() else None)
         elif event.button.id == "btn-pwd-cancel":
             self.dismiss(None)
 
     def on_input_submitted(self, event: Input.Submitted) -> None:
-        pwd = event.value.strip()
-        self.dismiss(pwd if pwd else None)
+        raw = event.value
+        self.dismiss(raw if raw.strip() else None)
 
 
 class DiffViewerModal(ModalScreen[None]):

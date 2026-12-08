@@ -9,7 +9,7 @@
     },
     "bat": {
       "arch": "bat",
-      "debian": "batcat",
+      "debian": "bat",
       "fedora": "bat",
       "suse": "bat",
       "alpine": "bat"
@@ -51,7 +51,7 @@
     },
     "docker-compose": {
       "arch": "docker-compose",
-      "debian": "docker-compose-v2",
+      "debian": "docker-compose",
       "fedora": "docker-compose",
       "suse": "docker-compose",
       "alpine": "docker-cli-compose"
@@ -167,6 +167,132 @@
       "fedora": "fastfetch",
       "suse": "fastfetch",
       "alpine": "fastfetch"
+    },
+    "openssh": {
+      "arch": "openssh",
+      "debian": "openssh-client",
+      "fedora": "openssh-clients",
+      "suse": "openssh",
+      "alpine": "openssh-client"
+    },
+    "openssh-client": {
+      "arch": "openssh",
+      "debian": "openssh-client",
+      "fedora": "openssh-clients",
+      "suse": "openssh",
+      "alpine": "openssh-client"
+    },
+    "ninja": {
+      "arch": "ninja",
+      "debian": "ninja-build",
+      "fedora": "ninja-build",
+      "suse": "ninja",
+      "alpine": "ninja"
+    },
+    "ninja-build": {
+      "arch": "ninja",
+      "debian": "ninja-build",
+      "fedora": "ninja-build",
+      "suse": "ninja",
+      "alpine": "ninja"
+    },
+    "go": {
+      "arch": "go",
+      "debian": "golang-go",
+      "fedora": "golang",
+      "suse": "go",
+      "alpine": "go"
+    },
+    "golang": {
+      "arch": "go",
+      "debian": "golang-go",
+      "fedora": "golang",
+      "suse": "go",
+      "alpine": "go"
+    },
+    "golang-go": {
+      "arch": "go",
+      "debian": "golang-go",
+      "fedora": "golang",
+      "suse": "go",
+      "alpine": "go"
+    },
+    "7zip": {
+      "arch": "7zip",
+      "debian": "p7zip-full",
+      "fedora": "p7zip",
+      "suse": "7zip",
+      "alpine": "7zip"
+    },
+    "p7zip-full": {
+      "arch": "7zip",
+      "debian": "p7zip-full",
+      "fedora": "p7zip",
+      "suse": "7zip",
+      "alpine": "7zip"
+    },
+    "noto-fonts-emoji": {
+      "arch": "noto-fonts-emoji",
+      "debian": "fonts-noto-color-emoji",
+      "fedora": "google-noto-emoji-color-fonts",
+      "suse": "noto-coloremoji-fonts",
+      "alpine": "font-noto-emoji"
+    },
+    "fonts-noto-color-emoji": {
+      "arch": "noto-fonts-emoji",
+      "debian": "fonts-noto-color-emoji",
+      "fedora": "google-noto-emoji-color-fonts",
+      "suse": "noto-coloremoji-fonts",
+      "alpine": "font-noto-emoji"
+    },
+    "python-virtualenv": {
+      "arch": "python-virtualenv",
+      "debian": "python3-venv",
+      "fedora": "python3-virtualenv",
+      "suse": "python3-virtualenv",
+      "alpine": "py3-virtualenv"
+    },
+    "python3-venv": {
+      "arch": "python-virtualenv",
+      "debian": "python3-venv",
+      "fedora": "python3-virtualenv",
+      "suse": "python3-virtualenv",
+      "alpine": "py3-virtualenv"
+    },
+    "networkmanager": {
+      "arch": "networkmanager",
+      "debian": "network-manager",
+      "fedora": "NetworkManager",
+      "suse": "NetworkManager",
+      "alpine": "networkmanager"
+    },
+    "network-manager": {
+      "arch": "networkmanager",
+      "debian": "network-manager",
+      "fedora": "NetworkManager",
+      "suse": "NetworkManager",
+      "alpine": "networkmanager"
+    },
+    "libreoffice": {
+      "arch": "libreoffice-fresh",
+      "debian": "libreoffice",
+      "fedora": "libreoffice",
+      "suse": "libreoffice",
+      "alpine": "libreoffice"
+    },
+    "libreoffice-fresh": {
+      "arch": "libreoffice-fresh",
+      "debian": "libreoffice",
+      "fedora": "libreoffice",
+      "suse": "libreoffice",
+      "alpine": "libreoffice"
+    },
+    "libreoffice-still": {
+      "arch": "libreoffice-still",
+      "debian": "libreoffice",
+      "fedora": "libreoffice",
+      "suse": "libreoffice",
+      "alpine": "libreoffice"
     }
   },
   "flatpak": {
@@ -200,6 +326,14 @@
     "mpv": "io.mpv.Mpv",
     "slack": "com.slack.Slack",
     "signal-desktop": "org.signal.Signal",
-    "calibre": "com.calibre_ebook.calibre"
+    "calibre": "com.calibre_ebook.calibre",
+    "brave": "com.brave.Browser",
+    "brave-browser": "com.brave.Browser",
+    "obsidian": "md.obsidian.Obsidian",
+    "bitwarden": "com.bitwarden.desktop",
+    "keepassxc": "org.keepassxc.KeePassXC",
+    "krita": "org.kde.krita",
+    "localsend": "org.localsend.localsend_app",
+    "handbrake": "fr.handbrake.ghb"
   }
 }

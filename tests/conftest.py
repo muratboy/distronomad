@@ -24,6 +24,7 @@ import pytest
 FAKED_SYSTEM_COMMANDS = {
     "systemctl",
     "sudo",
+    "doas",
     "pkexec",
     "pacman",
     "yay",
@@ -39,6 +40,7 @@ FAKED_SYSTEM_COMMANDS = {
     "dnf",
     "rpm",
     "zypper",
+    "apk",
     "flatpak",
     "snap",
     "npm",
@@ -52,6 +54,7 @@ FAKED_SYSTEM_COMMANDS = {
     "cargo",
     "lspci",
     "pgrep",
+    "restorecon",
 }
 
 # pacman -Sp için testlerin ayarlayabileceği kontrollü paket listesi
@@ -76,7 +79,7 @@ def _extract_base_cmd(cmd: Any) -> str:
             return ""
         raw_cmd = str(cmd[0])
         base = os.path.basename(raw_cmd)
-        if base in ("sudo", "pkexec"):
+        if base in ("sudo", "doas", "pkexec"):
             idx = 1
             while idx < len(cmd) and str(cmd[idx]).startswith("-"):
                 idx += 1
@@ -90,7 +93,7 @@ def _extract_base_cmd(cmd: Any) -> str:
         if not parts:
             return ""
         base = os.path.basename(parts[0])
-        if base in ("sudo", "pkexec"):
+        if base in ("sudo", "doas", "pkexec"):
             idx = 1
             while idx < len(parts) and parts[idx].startswith("-"):
                 idx += 1
@@ -207,7 +210,7 @@ def _get_fake_result(cmd: Any, **kwargs: Any) -> tuple[int, str, str]:
         else:
             stdout = ""
             returncode = 1
-    elif base_cmd in ("snap", "pipx", "cargo", "zypper", "dconf", "gsettings", "sudo", "pkexec"):
+    elif base_cmd in ("snap", "pipx", "cargo", "zypper", "apk", "dconf", "gsettings", "sudo", "doas", "pkexec", "restorecon"):
         stdout = ""
         returncode = 0
 

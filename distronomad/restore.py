@@ -5,6 +5,7 @@ DistroNomad - Geri Yükleme Motoru (Restore Engine).
 import os
 import errno
 import shutil
+import stat
 import tarfile
 import json
 import subprocess
@@ -32,6 +33,17 @@ from distronomad.packagemap import (
     translate_package,
     get_install_command,
     is_valid_package_name,
+    is_distro_specific_system_package,
+    get_flatpak_id,
+)
+from distronomad.sysutil import (
+    adapt_privilege_cmd,
+    clean_subprocess_env,
+    detect_immutable_system,
+    detect_privilege_tool,
+    is_root,
+    is_selinux_enforcing,
+    which_system_tool,
 )
 from distronomad.archive import (
     RUNTIME_SOCKET_NAMES,
@@ -74,6 +86,136 @@ def _is_sudo_auth_failure(stderr_text: Optional[str]) -> bool:
 _WORK_DIR_PREFIXES = ("distronomad_restore_", "distronomad_merged_", "distronomad_chain_dec_")
 _STALE_WORK_DIR_SECONDS = 24 * 3600
 _SPACE_MARGIN_BYTES = 64 * 1024 * 1024
+
+
+# Kimlik bilgisi dizinleri: ssh ve gpg grup/diğer kullanıcı erişimine izin vermez. Eski yedeklerden veya önceden yanlış
+# izinle oluşmuş dizinlerden gelen izinler, geri yükleme bu dizinlere dokunduysa yalnızca sahibine açık hâle getirilir.
+SENSITIVE_HOME_DIRS = (".ssh", ".gnupg", ".password-store", ".local/share/keyrings", ".local/share/kwalletd", ".pki")
+
+# Farklı dağıtım aileleri arasında doğrudan taşındığında ses, ekran veya kullanıcı servisi bozulmasına yol açabilen ayarlar
+CROSS_DISTRO_SENSITIVE_CONFIGS = frozenset({
+    ".config/pipewire",
+    ".config/wireplumber",
+    ".config/pulse",
+    ".config/systemd",
+    ".config/monitors.xml",
+    ".config/user-dirs.dirs",
+    ".local/share/kscreen",
+})
+
+# Farklı dağıtım aileleri arasında kaynak dağıtıma özgü yol/komut içerebilen kabuk başlangıç dosyaları (uyarılır)
+CROSS_DISTRO_SHELL_CONFIGS = frozenset({
+    ".bashrc",
+    ".bash_profile",
+    ".profile",
+    ".zshrc",
+    ".zshenv",
+    ".zprofile",
+    ".config/fish",
+})
+
+# Dağıtım aileleri arasında sık değişen sistem grubu eşleştirmeleri (kullanıcı bilgilendirmesi için)
+CROSS_DISTRO_GROUP_HINTS = {
+    "wheel": "sudo",
+    "sudo": "wheel",
+    "uucp": "dialout",
+    "dialout": "uucp",
+    "network": "netdev",
+    "netdev": "network",
+}
+
+
+def _normalize_rel_config_path(rel_path: str) -> str:
+    norm = (rel_path or "").replace("\\", "/").rstrip("/")
+    while norm.startswith("./"):
+        norm = norm[2:]
+    return norm.lstrip("/")
+
+
+def is_cross_distro_sensitive_config(rel_path: str) -> bool:
+    """Verilen göreli ayar yolunun çapraz dağıtım geçişlerinde ses/ekran/servis açısından hassas olup olmadığını döndürür."""
+    norm = _normalize_rel_config_path(rel_path)
+    if not norm:
+        return False
+    if norm in CROSS_DISTRO_SENSITIVE_CONFIGS:
+        return True
+    return any(norm.startswith(prefix + "/") for prefix in CROSS_DISTRO_SENSITIVE_CONFIGS)
+
+
+def is_cross_distro_shell_config(rel_path: str) -> bool:
+    """Verilen göreli ayar yolunun kabuk başlangıç dosyası olup olmadığını döndürür."""
+    norm = _normalize_rel_config_path(rel_path)
+    if not norm:
+        return False
+    if norm in CROSS_DISTRO_SHELL_CONFIGS:
+        return True
+    return any(norm.startswith(prefix + "/") for prefix in CROSS_DISTRO_SHELL_CONFIGS)
+
+
+def _relabel_selinux_paths(target_home: Path, restored_paths: List[str]) -> None:
+    """SELinux enforcing sistemlerde (Fedora/RHEL/openSUSE SELinux) geri yüklenen dosyaların bağlamını onarır."""
+    if not restored_paths or not is_selinux_enforcing():
+        return
+    restorecon_bin = which_system_tool("restorecon", which_func=shutil.which)
+    if not restorecon_bin:
+        return
+    targets: List[str] = []
+    seen = set()
+    try:
+        home_res = target_home.resolve()
+    except OSError:
+        home_res = target_home
+    for p_str in restored_paths:
+        p = Path(p_str)
+        if not p.exists() and not p.is_symlink():
+            continue
+        try:
+            rel = p.resolve().relative_to(home_res)
+            top = str(home_res / rel.parts[0]) if rel.parts else str(home_res)
+        except Exception:
+            top = str(p)
+        if top not in seen:
+            seen.add(top)
+            targets.append(top)
+    if not targets:
+        return
+    try:
+        subprocess.run(
+            ["restorecon", "-RF", "--"] + targets,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=30,
+            env=clean_subprocess_env(include_sbin=True),
+        )
+    except Exception:
+        pass
+
+
+def _restrict_sensitive_dirs(target_home: Path, restored_paths: List[str]) -> None:
+    """Geri yüklenen kimlik bilgisi dizinlerinde (ör. ~/.ssh, ~/.gnupg) grup ve diğer kullanıcı izinlerini kaldırır."""
+    restored = [Path(p) for p in restored_paths]
+    for rel in SENSITIVE_HOME_DIRS:
+        sens = target_home / rel
+        if sens.is_symlink() or not sens.is_dir():
+            continue
+        if not any(p == sens or sens in p.parents or p in sens.parents for p in restored):
+            continue
+        entries = [sens]
+        for root, dirs, files in os.walk(sens):
+            entries.extend(Path(root) / name for name in dirs + files)
+        for entry in entries:
+            try:
+                st = os.lstat(entry)
+            except OSError:
+                continue
+            if not (stat.S_ISDIR(st.st_mode) or stat.S_ISREG(st.st_mode)):
+                continue
+            mode = stat.S_IMODE(st.st_mode)
+            if mode & 0o077:
+                try:
+                    os.chmod(entry, mode & ~0o077)
+                except OSError:
+                    pass
 
 
 def _work_base_dir() -> Path:
@@ -154,14 +296,88 @@ SUDO_KEEPALIVE_INTERVAL: float = 60.0
 
 
 def _make_sudo_cmd(cmd: List[str], noninteractive: bool = False) -> List[str]:
-    """sudo komutuna noninteractive modda -n bayrağı ekler (zaten -n yoksa)."""
-    if not noninteractive or not cmd:
-        return list(cmd)
-    if cmd[0] == "sudo":
-        if len(cmd) > 1 and cmd[1] == "-n":
-            return list(cmd)
-        return ["sudo", "-n"] + list(cmd[1:])
-    return list(cmd)
+    """Root oturumu, doas veya sudo -n durumuna göre yetki yükseltme önekini uyarlar."""
+    return adapt_privilege_cmd(cmd, noninteractive=noninteractive)
+
+
+def _is_user_local_binary(name: str) -> bool:
+    """Aracın kullanıcının ev dizini içinde kurulu olup olmadığını (nvm/fnm/volta vb.) denetler."""
+    found = shutil.which(name)
+    if not found:
+        return False
+    try:
+        home_res = Path.home().resolve()
+        return Path(found).resolve().is_relative_to(home_res)
+    except Exception:
+        return False
+
+
+def _harden_pm_install_cmd(pm: str, cmd: List[str], noninteractive: bool = False) -> List[str]:
+    """Paket yöneticisi kurulum komutunu etkileşimsiz ve kilit-dayanıklı hâle getirir."""
+    if not cmd:
+        return []
+    mgr = pm.lower()
+    work = list(cmd)
+    if mgr == "npm" and work[0] == "sudo" and _is_user_local_binary("npm"):
+        work = work[1:]
+
+    work = _make_sudo_cmd(work, noninteractive=noninteractive)
+    if not work:
+        return []
+
+    if mgr in ("apt", "apt-get"):
+        # debconf etkileşimli kilidini, dpkg kilit yarışını ve yapılandırma sorularını önle
+        try:
+            apt_idx = next(i for i, tok in enumerate(work) if tok in ("apt-get", "apt"))
+        except StopIteration:
+            apt_idx = -1
+        if apt_idx >= 0:
+            has_env_df = any(tok.startswith("DEBIAN_FRONTEND=") for tok in work[:apt_idx])
+            if not has_env_df:
+                work = work[:apt_idx] + ["env", "DEBIAN_FRONTEND=noninteractive", "NEEDRESTART_MODE=a"] + work[apt_idx:]
+                apt_idx += 3
+            if "install" in work[apt_idx:]:
+                ins_idx = work.index("install", apt_idx)
+                lock_flags = [
+                    "-o", "DPkg::Lock::Timeout=60",
+                    "-o", "Dpkg::Options::=--force-confdef",
+                    "-o", "Dpkg::Options::=--force-confold",
+                ]
+                if "DPkg::Lock::Timeout=60" not in work:
+                    work = work[:ins_idx] + lock_flags + work[ins_idx:]
+    elif mgr == "zypper":
+        try:
+            z_idx = work.index("zypper")
+            if "--non-interactive" not in work and "-n" not in work[z_idx + 1:z_idx + 3]:
+                work.insert(z_idx + 1, "--non-interactive")
+        except ValueError:
+            pass
+    elif mgr == "flatpak":
+        if "install" in work and "--noninteractive" not in work:
+            ins_idx = work.index("install")
+            work.insert(ins_idx + 1, "--noninteractive")
+
+    return work
+
+
+def _privilege_precheck_ok(cmd: List[str], noninteractive: bool = False) -> bool:
+    """Yetki gerektiren komut için root/sudo/doas hazırlığını doğrular."""
+    if is_root():
+        return True
+    if not cmd or cmd[0] not in ("sudo", "doas"):
+        return True
+    priv_bin = cmd[0]
+    try:
+        s_chk = subprocess.run(
+            [priv_bin, "-n", "true"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+            env=clean_subprocess_env(),
+        )
+        return s_chk.returncode == 0
+    except Exception:
+        return False
 
 
 class SudoKeepalive:
@@ -265,13 +481,15 @@ class RestoreEngine:
         elif mgr in ["dnf"]:
             cmd_prefix = ["dnf", "info"]
         elif mgr in ["zypper"]:
-            cmd_prefix = ["zypper", "info"]
+            cmd_prefix = ["zypper", "--non-interactive", "info"]
+        elif mgr in ["apk"]:
+            cmd_prefix = ["apk", "info"]
 
         if not cmd_prefix:
             return None
 
         try:
-            env = dict(os.environ, LC_ALL="C")
+            env = clean_subprocess_env({"LC_ALL": "C"})
             cmd = cmd_prefix + list(package_names)
             proc = subprocess.run(
                 cmd,
@@ -282,11 +500,20 @@ class RestoreEngine:
                 env=env
             )
             found = set()
-            for match in re.finditer(r"^(?:Name|Package|İsim)\s*:\s*(\S+)", proc.stdout, re.MULTILINE | re.IGNORECASE):
-                pkg_name = match.group(1).strip()
-                found.add(pkg_name)
-                if ":" in pkg_name:
-                    found.add(pkg_name.split(":", 1)[0])
+            if mgr == "apk":
+                for line in (proc.stdout or "").splitlines():
+                    line = line.strip()
+                    if line and " description:" in line:
+                        name_ver = line.split(" description:", 1)[0].strip()
+                        for cand in package_names:
+                            if name_ver == cand or name_ver.startswith(f"{cand}-"):
+                                found.add(cand)
+            else:
+                for match in re.finditer(r"^(?:Name|Package|İsim)\s*:\s*(\S+)", proc.stdout, re.MULTILINE | re.IGNORECASE):
+                    pkg_name = match.group(1).strip()
+                    found.add(pkg_name)
+                    if ":" in pkg_name:
+                        found.add(pkg_name.split(":", 1)[0])
 
             # pacman -Si çıktısındaki Provides/Sağlananlar bilgisini de ekle
             for match in re.finditer(r"^(?:Provides|Sağlananlar)\s*:\s*(.+)$", proc.stdout, re.MULTILINE | re.IGNORECASE):
@@ -313,10 +540,25 @@ class RestoreEngine:
                     except Exception:
                         pass
 
-            # Komut başarısız olduysa ve hiçbir paket bulunamadıysa (sorgu hatası) None dön
+            # Komut başarısız olduysa ve hiçbir paket bulunamadıysa:
+            # "paket bulunamadı" mesajları gerçek bir sorgu hatası değil boş sonuç (set()) demektir.
             if proc.returncode != 0 and not found:
-                stderr_lower = proc.stderr.lower() if proc.stderr else ""
-                if "target not found" in stderr_lower or "hedef bulunamadı" in stderr_lower:
+                combined_err = ((proc.stderr or "") + "\n" + (proc.stdout or "")).lower()
+                not_found_markers = (
+                    "target not found",
+                    "hedef bulunamadı",
+                    "no packages found",
+                    "unable to locate package",
+                    "purely virtual",
+                    "no installation candidate",
+                    "no matching packages",
+                    "error: no matching",
+                    "not found",
+                    "no matching items",
+                    "no provider of",
+                    "no such package",
+                )
+                if any(marker in combined_err for marker in not_found_markers):
                     return found
                 return None
 
@@ -364,6 +606,17 @@ class RestoreEngine:
                 if isinstance(e, OSError) and e.errno == errno.ENOSPC:
                     raise OSError(errno.ENOSPC, t("restore_err_no_space_during_extract", path=work_parent)) from e
                 raise
+            finally:
+                # Şifreli geçici arşivi açma tamamlanır tamamlanmaz sil: diskte aynı anda iki devasa kopya tutma
+                if self.decrypted_temp_file is not None:
+                    dec_parent = self.decrypted_temp_file.parent
+                    try:
+                        self.decrypted_temp_file.unlink(missing_ok=True)
+                        if dec_parent.name.startswith("distronomad_restore_dec_"):
+                            shutil.rmtree(dec_parent, ignore_errors=True)
+                    except OSError:
+                        pass
+                    self.decrypted_temp_file = None
 
         return self.source_dir
 
@@ -377,7 +630,11 @@ class RestoreEngine:
 
         # Hızlı inceleme modu: Tüm arşivi diske açmadan doğrudan akıştan manifest.json oku
         if not extract_files and not self.backup_path.is_dir():
-            manifest = read_manifest_from_backup(self.backup_path, password=self.password)
+            manifest = read_manifest_from_backup(
+                self.backup_path,
+                password=self.password,
+                raise_on_crypto_error=True,
+            )
             if manifest is not None:
                 self.manifest = manifest
                 return self.manifest
@@ -451,7 +708,7 @@ class RestoreEngine:
                             cand = cand1
 
                 if not cand or not cand.exists():
-                    base_desc = str(cand) if cand else (options.base_backup_path if first_hop else curr_manifest.base_backup_name) or "belirtilmemiş"
+                    base_desc = str(cand) if cand else (options.base_backup_path if first_hop else curr_manifest.base_backup_name) or t("value_unspecified")
                     raise FileNotFoundError(t("restore_err_base_not_found", base=base_desc))
 
                 cand_res = cand.resolve()
@@ -517,18 +774,21 @@ class RestoreEngine:
                         safe_copytree(member_path, self.merged_extracted_dir, symlinks=True, dirs_exist_ok=True)
                     else:
                         archive_to_extract = member_path
+                        member_dec_dir: Optional[Path] = None
                         if is_encrypted_file(member_path):
                             if not self.password:
                                 raise ValueError(t("restore_err_base_encrypted", name=member_path.name))
-                            temp_dec_dir = _make_work_dir("distronomad_chain_dec_", _file_size(member_path))
-                            temp_chain_cleanups.append(temp_dec_dir)
+                            member_dec_dir = _make_work_dir("distronomad_chain_dec_", _file_size(member_path))
+                            temp_chain_cleanups.append(member_dec_dir)
                             stem = member_path.name[:-4] if member_path.name.endswith(".enc") else member_path.name
-                            dec_file = temp_dec_dir / stem
+                            dec_file = member_dec_dir / stem
                             self._notify("şifre_çözme", t("restore_notify_decrypting_base", name=member_path.name))
                             decrypt_archive(member_path, dec_file, self.password)
                             archive_to_extract = dec_file
 
                         self._extract_archive(archive_to_extract, self.merged_extracted_dir)
+                        if member_dec_dir and member_dec_dir.exists():
+                            shutil.rmtree(member_dec_dir, ignore_errors=True)
 
                 # Son olarak bu artımlı yedeğin (en güncel) dosyalarını üzerine yaz
                 self._notify("birleştirme", t("restore_notify_integrating_inc", name=self.backup_path.name))
@@ -886,7 +1146,39 @@ class RestoreEngine:
                             shutil.copy2(src_item, dst_item, follow_symlinks=False)
 
                     results["restored_files"].append(str(dst_item))
-                # 3. Aşama: Uygulamaları ve Paketleri Kur
+
+            if not options.dry_run:
+                all_restored_paths = results["restored_configs"] + results["restored_files"]
+                _restrict_sensitive_dirs(target_home, all_restored_paths)
+                _relabel_selinux_paths(target_home, all_restored_paths)
+
+                # Kullanıcı adı / ev dizini yolu değiştiyse dosya içi mutlak yollara karşı bilgilendir
+                if all_restored_paths and self.manifest.system_info and self.manifest.system_info.home_dir:
+                    src_home_str = str(self.manifest.system_info.home_dir).rstrip("/")
+                    tgt_home_str = str(target_home).rstrip("/")
+                    src_user = Path(src_home_str).name if src_home_str else ""
+                    tgt_user = Path(tgt_home_str).name if tgt_home_str else ""
+                    if src_user and tgt_user and src_user != tgt_user and src_home_str != tgt_home_str:
+                        results["warnings"].append(
+                            t("restore_warn_home_path_changed", src_home=src_home_str, target_home=tgt_home_str)
+                        )
+
+                # Yerel tarayıcı profili geri yüklendiyse ancak hedefte Flatpak/Snap sürümü varsa uyar
+                browser_sandbox_hints = [
+                    (".mozilla/firefox", "firefox", target_home / ".var/app/org.mozilla.firefox", target_home / "snap/firefox"),
+                    (".config/chromium", "chromium", target_home / ".var/app/org.chromium.Chromium", target_home / "snap/chromium"),
+                    (".config/BraveSoftware", "brave-browser", target_home / ".var/app/com.brave.Browser", target_home / "snap/brave"),
+                ]
+                restored_cfg_set = set(results["restored_configs"])
+                for rel_prof, bin_name, fp_dir, snap_dir in browser_sandbox_hints:
+                    expected_dst = str(target_home / rel_prof)
+                    if expected_dst in restored_cfg_set and (fp_dir.exists() or snap_dir.exists()):
+                        alt_dir = str(fp_dir if fp_dir.exists() else snap_dir)
+                        results["warnings"].append(
+                            t("restore_warn_browser_profile_sandbox", app=bin_name, native_dir=expected_dst, sandbox_dir=alt_dir)
+                        )
+
+            # 3. Aşama: Uygulamaları ve Paketleri Kur
             if has_pkg_install:
                 current_step += 1
                 self._notify(
@@ -904,12 +1196,18 @@ class RestoreEngine:
                 target_family = detect_distro_family(current_sys.distro_id, current_sys.distro_like)
 
                 # Hedef sistemde mevcut ana sistem paket yöneticisini bul
-                sys_pms = ["pacman", "yay", "paru", "apt", "apt-get", "dnf", "zypper"]
+                sys_pms = ["pacman", "yay", "paru", "apt", "apt-get", "dnf", "zypper", "apk"]
                 target_sys_pm = None
                 for pm_cand in (current_sys.available_package_managers or []):
                     if pm_cand in sys_pms:
                         target_sys_pm = pm_cand
                         break
+
+                immutable_kind = detect_immutable_system()
+                if immutable_kind and not options.dry_run:
+                    imm_warn = t("restore_warn_immutable_system", kind=immutable_kind)
+                    logger.warning(imm_warn)
+                    results["warnings"].append(imm_warn)
 
                 # Paketleri yöneticilere göre grupla
                 pkgs_by_pm: Dict[str, List[str]] = {}
@@ -930,7 +1228,7 @@ class RestoreEngine:
                             continue
 
                         pm = pkg.manager
-                        if pm in ["pacman", "yay", "paru", "apt", "apt-get", "dnf", "zypper"]:
+                        if pm in ["pacman", "yay", "paru", "apt", "apt-get", "dnf", "zypper", "apk"]:
                             target_pm = target_sys_pm or pm
 
                             # Dağıtım ailesini paket yöneticisine göre de tahmin et (distro_id bilinmiyorsa)
@@ -944,6 +1242,8 @@ class RestoreEngine:
                                     src_fam_eff = "fedora"
                                 elif pm in ["zypper"]:
                                     src_fam_eff = "suse"
+                                elif pm in ["apk"]:
+                                    src_fam_eff = "alpine"
 
                             target_fam_eff = target_family
                             if target_fam_eff == "unknown":
@@ -955,6 +1255,8 @@ class RestoreEngine:
                                     target_fam_eff = "fedora"
                                 elif target_pm in ["zypper"]:
                                     target_fam_eff = "suse"
+                                elif target_pm in ["apk"]:
+                                    target_fam_eff = "alpine"
 
                             # Çekirdek sürücüsü paketleri (NVIDIA, Broadcom wl) açık kaynak sürücüyü kapatır; modül
                             # bu sistemin çekirdeği için derlenemezse açılışta siyah ekran olur. Bu yüzden diğer
@@ -971,7 +1273,11 @@ class RestoreEngine:
                             if src_fam_eff == target_fam_eff or pm == target_pm:
                                 pkgs_by_pm.setdefault(target_pm, []).append(pkg.name)
                             else:
-                                # Farklı dağıtım ailesi: eşleme varsa onu, yoksa kaynak adı aday al
+                                # Farklı dağıtım ailesi: kaynak dağıtıma özgü çekirdek/önyükleyici/meta paketleri ele
+                                if is_distro_specific_system_package(pkg.name, src_fam_eff):
+                                    results["untranslated_packages"].append(pkg.name)
+                                    continue
+                                # Eşleme varsa onu, yoksa kaynak adı aday al
                                 translated_name = translate_package(pkg.name, src_fam_eff, target_fam_eff, fallback_to_source=False)
                                 cand_name = translated_name if translated_name else pkg.name
                                 cross_candidates_by_pm.setdefault(target_pm, []).append((pkg, cand_name))
@@ -980,6 +1286,32 @@ class RestoreEngine:
                             pkgs_by_pm.setdefault("flatpak", []).append(flatpak_id)
                         else:
                             pkgs_by_pm.setdefault(pm, []).append(pkg.name)
+
+                    apt_updated = False
+                    # Taze APT sistemlerinde apt-cache show boş indeks dönmesin diye çapraz sorgudan ÖNCE güncelle
+                    if not options.dry_run and any(t_pm in ("apt", "apt-get") for t_pm in cross_candidates_by_pm):
+                        update_cmd = _make_sudo_cmd(["sudo", "apt-get", "update"], options.sudo_noninteractive)
+                        import sys as _sys_mod
+                        _is_tty = bool(_sys_mod.stdin and hasattr(_sys_mod.stdin, "isatty") and _sys_mod.stdin.isatty())
+                        if options.sudo_noninteractive:
+                            _is_tty = False
+                        if _privilege_precheck_ok(update_cmd, options.sudo_noninteractive) or _is_tty:
+                            apt_updated = True
+                            self._notify("kurulum", t("restore_notify_apt_update"))
+                            try:
+                                proc_up = subprocess.run(
+                                    update_cmd,
+                                    stdout=subprocess.PIPE,
+                                    stderr=subprocess.PIPE,
+                                    text=True,
+                                    timeout=120,
+                                    stdin=subprocess.DEVNULL if options.sudo_noninteractive else None,
+                                    env=clean_subprocess_env({"DEBIAN_FRONTEND": "noninteractive"}),
+                                )
+                                if proc_up.returncode != 0:
+                                    results["failed_packages"].append(f"apt update: {proc_up.stderr[:200]}")
+                            except Exception as e:
+                                results["failed_packages"].append(t("restore_err_update_error", pm="apt", error=str(e)))
 
                     # Farklı dağıtım ailesinden gelen aday paketleri hedef depoda toplu sorgula
                     for target_pm, cand_list in cross_candidates_by_pm.items():
@@ -997,6 +1329,20 @@ class RestoreEngine:
                                 else:
                                     # Depoda olmayanlar kurulumdan çıkarılıp raporlansın
                                     results["untranslated_packages"].append(pkg.name)
+
+                    # Çevrilemeyen GUI uygulamaları için Flatpak alternatifi öner
+                    if results["untranslated_packages"]:
+                        fp_alts = []
+                        for up_name in results["untranslated_packages"]:
+                            fp_id = get_flatpak_id(up_name)
+                            if fp_id and fp_id not in fp_alts:
+                                fp_alts.append(f"{up_name} -> {fp_id}")
+                        if fp_alts:
+                            results["warnings"].append(
+                                t("restore_warn_flatpak_alternatives", count=len(fp_alts), items=", ".join(fp_alts[:6]))
+                            )
+                else:
+                    apt_updated = False
 
                 # Canlı donanım taramasına göre sürücü paketleri: çekirdek modülü kurmayanlar (mikro kod, mesa)
                 # diğer paketlerle birlikte kurulur; modül kuranlar aşağıda ayrı, denetimli ve doğrulamalı adımdadır.
@@ -1017,22 +1363,23 @@ class RestoreEngine:
                             if dpkg not in pkgs_by_pm.setdefault(eff_pm, []):
                                 pkgs_by_pm[eff_pm].append(dpkg)
 
-                apt_updated = False
-                for pm, pkg_list in pkgs_by_pm.items():
+                # Önce sistem paket yöneticileri (apt/pacman/dnf/zypper/apk), sonra flatpak/snap/pipx/cargo/npm/vscode
+                _sys_pm_set = {"pacman", "apt", "apt-get", "dnf", "zypper", "apk", "yay", "paru"}
+                ordered_pms = sorted(pkgs_by_pm.items(), key=lambda kv: (0 if kv[0] in _sys_pm_set else 1))
+
+                for pm, pkg_list in ordered_pms:
                     if not pkg_list:
                         continue
                     cmd, desc = get_install_command(pm, pkg_list)
                     if not cmd:
                         continue
 
-                    # B-9: sudo gerektiren kurulumlardan önce 'sudo -n true' ile ön kontrol yap
-                    if pm in ["pacman", "apt", "apt-get", "dnf", "zypper", "snap", "npm"]:
-                        sudo_ok = False
-                        try:
-                            s_chk = subprocess.run(["sudo", "-n", "true"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
-                            sudo_ok = (s_chk.returncode == 0)
-                        except Exception:
-                            sudo_ok = False
+                    eff_cmd = _harden_pm_install_cmd(pm, cmd, options.sudo_noninteractive)
+
+                    # B-9: sudo/doas gerektiren kurulumlardan önce yetki ön kontrolü yap (root ise atlanır)
+                    needs_priv = bool(eff_cmd and eff_cmd[0] in ("sudo", "doas"))
+                    if needs_priv and not is_root():
+                        sudo_ok = _privilege_precheck_ok(eff_cmd, options.sudo_noninteractive)
 
                         import sys
                         is_interactive = bool(sys.stdin and hasattr(sys.stdin, "isatty") and sys.stdin.isatty())
@@ -1046,7 +1393,7 @@ class RestoreEngine:
                             results["failed_packages"].append(f"{pm} ({t('restore_sudo_failed_tag')})")
                             continue
 
-                    if pm in ["apt", "apt-get"]:
+                    if pm in ["apt", "apt-get"] and not apt_updated:
                         if options.dry_run:
                             results["installed_packages"].append(t("restore_dry_run_apt_update"))
                         else:
@@ -1058,7 +1405,9 @@ class RestoreEngine:
                                     stdout=subprocess.PIPE,
                                     stderr=subprocess.PIPE,
                                     text=True,
-                                    timeout=120
+                                    timeout=120,
+                                    stdin=subprocess.DEVNULL if options.sudo_noninteractive else None,
+                                    env=clean_subprocess_env({"DEBIAN_FRONTEND": "noninteractive"}),
                                 )
                                 if proc_up.returncode != 0:
                                     results["failed_packages"].append(f"{pm} update: {proc_up.stderr[:200]}")
@@ -1071,10 +1420,41 @@ class RestoreEngine:
                     else:
                         self._notify("kurulum", t("restore_notify_installing_pkgs", desc=desc, count=len(pkg_list)))
                         timeout_sec = max(300, len(pkg_list) * 60)
+                        run_env = clean_subprocess_env({"DEBIAN_FRONTEND": "noninteractive", "NEEDRESTART_MODE": "a"})
+                        run_stdin = subprocess.DEVNULL if (options.sudo_noninteractive or not needs_priv) else None
+
+                        # pipx install birçok sürümde tek seferde yalnızca tek paket kabul eder
+                        if pm == "pipx" and len(pkg_list) > 1:
+                            for single_pkg in pkg_list:
+                                s_cmd, _ = get_install_command(pm, [single_pkg])
+                                try:
+                                    eff_s_cmd = _harden_pm_install_cmd(pm, s_cmd, options.sudo_noninteractive)
+                                    s_proc = subprocess.run(
+                                        eff_s_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                        text=True, timeout=180, stdin=subprocess.DEVNULL, env=run_env
+                                    )
+                                    if s_proc.returncode == 0:
+                                        results["installed_packages"].append(single_pkg)
+                                    else:
+                                        err_detail = s_proc.stderr[:200].strip() or t("restore_err_exit_code", code=s_proc.returncode)
+                                        results["failed_packages"].append(f"{pm}:{single_pkg} ({err_detail})")
+                                except FileNotFoundError:
+                                    warn_msg = t("restore_warn_pm_not_installed", pm=pm)
+                                    results["warnings"].append(warn_msg)
+                                    results["failed_packages"].append(f"{pm} ({t('restore_pm_missing_tag')})")
+                                    break
+                                except subprocess.TimeoutExpired:
+                                    results["failed_packages"].append(t("restore_err_single_pkg_timeout", pm=pm, pkg=single_pkg, sec=180))
+                                except Exception as s_ex:
+                                    results["failed_packages"].append(f"{pm}:{single_pkg} ({str(s_ex)})")
+                            continue
+
                         try:
                             # 1. Adım: Toplu paket kurulumu dene
-                            eff_cmd = _make_sudo_cmd(cmd, options.sudo_noninteractive)
-                            proc = subprocess.run(eff_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=timeout_sec)
+                            proc = subprocess.run(
+                                eff_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                text=True, timeout=timeout_sec, stdin=run_stdin, env=run_env
+                            )
                             if proc.returncode == 0:
                                 results["installed_packages"].extend(pkg_list)
                             else:
@@ -1084,8 +1464,11 @@ class RestoreEngine:
                                 for single_pkg in pkg_list:
                                     s_cmd, _ = get_install_command(pm, [single_pkg])
                                     try:
-                                        eff_s_cmd = _make_sudo_cmd(s_cmd, options.sudo_noninteractive)
-                                        s_proc = subprocess.run(eff_s_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=120)
+                                        eff_s_cmd = _harden_pm_install_cmd(pm, s_cmd, options.sudo_noninteractive)
+                                        s_proc = subprocess.run(
+                                            eff_s_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                            text=True, timeout=120, stdin=run_stdin, env=run_env
+                                        )
                                         if s_proc.returncode == 0:
                                             results["installed_packages"].append(single_pkg)
                                             consecutive_auth_or_timeout_failures = 0
@@ -1110,6 +1493,11 @@ class RestoreEngine:
                                         logger.warning(cb_msg)
                                         results["warnings"].append(cb_msg)
                                         break
+                        except FileNotFoundError:
+                            warn_msg = t("restore_warn_pm_not_installed", pm=pm)
+                            logger.warning(warn_msg)
+                            results["warnings"].append(warn_msg)
+                            results["failed_packages"].append(f"{pm} ({t('restore_pm_missing_tag')})")
                         except subprocess.TimeoutExpired:
                             results["failed_packages"].append(t("restore_err_pkg_timeout", pm=pm, sec=timeout_sec))
                         except Exception as e:
@@ -1173,6 +1561,26 @@ class RestoreEngine:
                         results["restored_system_state"].append(str(ref_dest))
                     except Exception:
                         pass
+
+                    # Çapraz dağıtım sistem grubu eşleşme ipucu (wheel <-> sudo, uucp <-> dialout, network <-> netdev)
+                    groups_file = state_src / "user_groups.txt"
+                    if groups_file.exists():
+                        try:
+                            src_fam_ss = detect_distro_family(self.manifest.system_info.distro_id, self.manifest.system_info.distro_like)
+                            tgt_fam_ss = detect_distro_family(current_sys.distro_id, current_sys.distro_like)
+                            if src_fam_ss != "unknown" and tgt_fam_ss != "unknown" and src_fam_ss != tgt_fam_ss:
+                                saved_groups = [g.strip() for g in groups_file.read_text(encoding="utf-8", errors="ignore").splitlines() if g.strip()]
+                                mapped_hints = [
+                                    f"{g} -> {CROSS_DISTRO_GROUP_HINTS[g]}"
+                                    for g in saved_groups
+                                    if g in CROSS_DISTRO_GROUP_HINTS
+                                ]
+                                if mapped_hints:
+                                    results["warnings"].append(
+                                        t("restore_warn_group_name_diff", hints=", ".join(mapped_hints))
+                                    )
+                        except OSError:
+                            pass
 
                     # Gerçek kullanıcı ev dizinine yükleniyorsa dconf ve crontab'ı da uygula
                     if is_real_home:
@@ -1599,6 +2007,28 @@ class RestoreEngine:
             self.decrypted_temp_file = None
 
 
+def _same_transaction_records(target_tx: Path, data: Dict[str, Any]) -> List[Tuple[Path, Dict[str, Any]]]:
+    """
+    Bir geri yükleme işlemi iki dosyaya kaydedilir (restore_<zaman>.json ve last_restore.json). Açılan dosya dışında
+    aynı işlemi (aynı zaman damgası ve oluşturulma anı) kaydeden diğer dosyayı ve içeriğini döndürür.
+    """
+    ts = data.get("timestamp")
+    if not ts:
+        return []
+    records: List[Tuple[Path, Dict[str, Any]]] = []
+    for cand in (target_tx.parent / "last_restore.json", target_tx.parent / f"restore_{ts}.json"):
+        try:
+            if not cand.exists() or cand.resolve() == target_tx.resolve():
+                continue
+            with open(cand, "r", encoding="utf-8") as f:
+                other = json.load(f)
+        except (OSError, ValueError):
+            continue
+        if isinstance(other, dict) and other.get("timestamp") == ts and other.get("created_at") == data.get("created_at"):
+            records.append((cand, other))
+    return records
+
+
 def rollback_restore(
     transaction_file: Optional[Path] = None,
     progress_callback: Optional[Callable[[ProgressUpdate], None]] = None,
@@ -1628,8 +2058,13 @@ def rollback_restore(
 
     # Aynı işlem ikinci kez geri alınırsa, ilk geri almadan sonra aynı yollarda oluşturulan
     # kullanıcı dosyaları ("created" kayıtları) silinir ve crontab yeniden kaldırılır; bu yüzden engellenir.
-    if data.get("rolled_back_at"):
-        raise RuntimeError(t("restore_err_already_rolled_back", time=data.get("rolled_back_at")))
+    # İşlem iki dosyada kayıtlı olduğundan diğer dosyadaki işaret de denetlenir.
+    sibling_records = _same_transaction_records(target_tx, data)
+    already_rolled_back = data.get("rolled_back_at") or next(
+        (other.get("rolled_back_at") for _, other in sibling_records if other.get("rolled_back_at")), None
+    )
+    if already_rolled_back:
+        raise RuntimeError(t("restore_err_already_rolled_back", time=already_rolled_back))
 
     operations = data.get("operations", [])
     reverted_files = []
@@ -1712,6 +2147,13 @@ def rollback_restore(
             json.dump(data, f, indent=2, ensure_ascii=False)
     except Exception:
         pass
+    for sibling_path, other in sibling_records:
+        other["rolled_back_at"] = data["rolled_back_at"]
+        try:
+            with open(sibling_path, "w", encoding="utf-8") as f:
+                json.dump(other, f, indent=2, ensure_ascii=False)
+        except Exception:
+            pass
 
     return {
         "success": len(errors) == 0,

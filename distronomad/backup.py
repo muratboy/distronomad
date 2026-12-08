@@ -26,6 +26,7 @@ from distronomad.archive import (
     extract_tar_archive,
 )
 from distronomad.i18n import t
+from distronomad.sysutil import clean_subprocess_env
 
 logger = logging.getLogger(__name__)
 
@@ -34,6 +35,8 @@ DEFAULT_ZSTD_COMPRESSION_LEVEL = 3
 
 # FAT32 Dosya Sistemi Sınırları ve Koruması
 FAT_FILESYSTEM_TYPES = {"vfat", "msdos", "fat"}
+# Sembolik bağ ve POSIX izinlerini desteklemeyen dosya sistemleri (yalnızca 'dir' formatı için uyarılır)
+NON_POSIX_DIR_FILESYSTEM_TYPES = {"exfat", "ntfs", "ntfs3", "fuseblk", "cifs", "smb3"}
 FAT32_ARCHIVE_WARN_BYTES = int(3.5 * 1024 * 1024 * 1024)  # 3.5 GiB (3,758,096,384 bytes)
 FAT32_SINGLE_FILE_WARN_BYTES = 4 * 1024 * 1024 * 1024      # 4 GiB (4,294,967,296 bytes)
 
@@ -261,6 +264,13 @@ def check_fat32_risk(
     target_p = Path(target_path)
     fs_type = get_filesystem_type(target_p, mountinfo_path=mountinfo_path)
     if not is_fat_filesystem(target_p, mountinfo_path=mountinfo_path):
+        if archive_format == "dir" and fs_type and fs_type.lower() in NON_POSIX_DIR_FILESYSTEM_TYPES:
+            return Fat32RiskAssessment(
+                has_risk=True,
+                reason="non_posix_dir_unsupported",
+                target_fs=fs_type,
+                message=t("non_posix_dir_unsupported_warning", fs=fs_type),
+            )
         return Fat32RiskAssessment(has_risk=False, target_fs=fs_type)
 
     if archive_format == "dir":
@@ -323,9 +333,19 @@ from distronomad.models import (
 )
 from distronomad.standalone_script import generate_standalone_restore_script
 from distronomad.ignore import SmartIgnoreFilter
-from distronomad.crypto import encrypt_archive, decrypt_archive, is_encrypted_file
+from distronomad.crypto import encrypt_archive, decrypt_archive, is_encrypted_file, EncryptedArchiveWriter
 from distronomad.hardware import scan_hardware_profile
 
+
+def _local_tmp_dir() -> Path:
+    """Ev dizininin diskindeki geçici çalışma dizini (~/.cache/distronomad/tmp, yalnızca kullanıcıya açık)."""
+    base = Path(os.environ.get("XDG_CACHE_HOME") or (Path.home() / ".cache")) / "distronomad" / "tmp"
+    base.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(base, 0o700)
+    except OSError:
+        pass
+    return base
 
 
 def compute_sha256(file_path: Path) -> str:
@@ -892,6 +912,8 @@ def scan_and_compare_entries(
                 "src": entry_path,
                 "rel_key": rel_key,
                 "dest_rel": dest_rel,
+                "base_src": src_path,
+                "base_dest_rel": base_dest_rel,
                 "reason": reason,
                 "size": sz
             }
@@ -952,6 +974,8 @@ def scan_and_compare_entries(
                 "src": entry_path,
                 "rel_key": rel_key,
                 "dest_rel": dest_rel,
+                "base_src": src_path,
+                "base_dest_rel": base_dest_rel,
                 "reason": reason,
                 "size": sz
             }
@@ -970,6 +994,64 @@ def scan_and_compare_entries(
     )
 
     return changed_items, unchanged_items, bytes_saved, deleted_files
+
+
+def iter_item_parent_dirs(item: Dict[str, Any]) -> Iterator[Tuple[Path, Path]]:
+    """
+    Yedeklenen bir dosyanın, ögenin kök dizini dahil içinde bulunduğu dizinleri (kaynak_dizin, yedek_içi_yol)
+    çiftleri olarak dıştan içe üretir. Dizin izinlerinin (ör. ~/.ssh ve ~/.gnupg 0700) yedeğe taşınması için
+    kullanılır; tek dosyalık ögelerde hiçbir şey üretmez.
+    """
+    base_src = item.get("base_src")
+    base_dest = item.get("base_dest_rel")
+    if base_src is None or base_dest is None:
+        return
+    try:
+        inner = Path(item["dest_rel"]).relative_to(base_dest)
+    except ValueError:
+        return
+    if not inner.parts:
+        return
+    cur_src = Path(base_src)
+    cur_dest = Path(base_dest)
+    yield cur_src, cur_dest
+    for part in inner.parts[:-1]:
+        cur_src = cur_src / part
+        cur_dest = cur_dest / part
+        yield cur_src, cur_dest
+
+
+def copy_dir_mode(src_dir: Path, dst_dir: Path) -> None:
+    """
+    Dizinin izin ve zaman bilgisini kopyalar (ör. ~/.ssh 0700). Sahibinin okuma/yazma/geçiş izni her zaman açık
+    kalır: salt okunur kaynak dizinler (ör. Go modül önbelleği 0555) yedeği ve geçici dizinleri silinemez yapmasın.
+    """
+    shutil.copystat(src_dir, dst_dir)
+    mode = stat.S_IMODE(os.stat(dst_dir).st_mode)
+    if mode & stat.S_IRWXU != stat.S_IRWXU:
+        os.chmod(dst_dir, mode | stat.S_IRWXU)
+
+
+def copy_dir_modes(src_root: Path, dst_root: Path) -> None:
+    """
+    Kaynak ağaçtaki dizinlerin izin ve zaman bilgisini hedefte karşılığı olan dizinlere uygular
+    (ör. ~/.ssh 0700). Dosyalar kopyalandıktan sonra çağrılır; hedefte olmayan dizinlere inmez.
+    """
+    if src_root.is_symlink() or not src_root.is_dir():
+        return
+    try:
+        for root, dirs, _files in os.walk(str(src_root)):
+            root_path = Path(root)
+            dst_dir = dst_root / root_path.relative_to(src_root)
+            if dst_dir.is_symlink() or not dst_dir.is_dir():
+                dirs[:] = []
+                continue
+            try:
+                copy_dir_mode(root_path, dst_dir)
+            except OSError:
+                pass
+    except OSError:
+        pass
 
 
 def copy_single_file(
@@ -1280,8 +1362,22 @@ class BackupEngine:
                 for dir_src, dir_dest_rel in empty_dirs:
                     try:
                         (target_dir / dir_dest_rel).mkdir(parents=True, exist_ok=True)
+                        copy_dir_mode(dir_src, target_dir / dir_dest_rel)
                     except OSError as e:
                         logger.warning(t("backup_warn_empty_dir_add_failed", path=str(dir_src), error=str(e)))
+
+                # Dizin izinlerini koru (ör. ~/.ssh ve ~/.gnupg 0700): dosyalar kopyalandıktan sonra uygulanır
+                mode_applied: set = set()
+                for item in items_to_copy:
+                    for dir_src, dir_dest_rel in iter_item_parent_dirs(item):
+                        dst_dir = target_dir / dir_dest_rel
+                        if dst_dir in mode_applied or dst_dir.is_symlink() or not dst_dir.is_dir():
+                            continue
+                        mode_applied.add(dst_dir)
+                        try:
+                            copy_dir_mode(dir_src, dst_dir)
+                        except OSError:
+                            pass
 
                 # Paket listelerini doğrudan hedefe yaz
                 packages_dir = target_dir / "packages"
@@ -1372,14 +1468,19 @@ class BackupEngine:
 
         # ----------------- HEDEF: ARŞİV (.tar.zst / .tar.gz / .tar) -----------------
         # Dosyaları /tmp altına kopyalamadan doğrudan arşive akıt (streaming tar.add).
-        # Yalnızca manifest/küçük meta dosyalar için hedef dizinde geçici meta alanı oluştur.
-        meta_staging_dir = Path(tempfile.mkdtemp(prefix="distronomad_meta_", dir=self.output_path.parent))
+        # Yalnızca manifest/küçük meta dosyalar için geçici meta alanı oluştur: şifresiz yedekte hedef dizinde,
+        # şifreli yedekte ev dizinindeki önbellekte (şifreli yedeğin düz metin izi hedef diske düşmesin).
+        meta_parent = _local_tmp_dir() if self.password else self.output_path.parent
+        meta_staging_dir = Path(tempfile.mkdtemp(prefix="distronomad_meta_", dir=meta_parent))
         try:
             os.chmod(meta_staging_dir, 0o700)
         except OSError:
             pass
         temp_raw_archive = self.output_path.parent / f".tmp_raw_{os.getpid()}_{datetime.now().strftime('%H%M%S%f')}_{self.output_path.name}"
         temp_enc_archive: Optional[Path] = None
+        if self.password:
+            # Şifreli yedekte arşiv akışı doğrudan openssl'den geçer; hedefe yalnızca şifreli hâli yazılır
+            temp_enc_archive = self.output_path.parent / f".tmp_enc_{os.getpid()}_{datetime.now().strftime('%H%M%S%f')}_{self.output_path.name}"
         archive_success = False
         try:
             items_to_copy = changed_items if self.backup_mode == "incremental" else (changed_items + unchanged_items)
@@ -1515,6 +1616,25 @@ class BackupEngine:
 
                 changed_during_backup: List[str] = []
                 skipped_paths = {sf["path"] for sf in self.skipped_files}
+                added_dirs: set = set()
+
+                def _add_dir_entry(dir_src: Path, dir_dest_rel: Path) -> None:
+                    # Dizin girdisi izinleri taşır: arşiv açılırken ~/.ssh gibi dizinler 0755 değil kendi izniyle oluşur.
+                    # Sahibinin rwx izni açık tutulur (salt okunur dizinler açılan yedeği silinemez yapmasın).
+                    arc_dir = str(dir_dest_rel).replace("\\", "/")
+                    if arc_dir in added_dirs:
+                        return
+                    added_dirs.add(arc_dir)
+                    try:
+                        info = tar_obj.gettarinfo(str(dir_src), arcname=arc_dir)
+                        if info.isdir():
+                            info.mode |= stat.S_IRWXU
+                        tar_obj.addfile(info)
+                    except (OSError, PermissionError, FileNotFoundError) as e:
+                        if getattr(e, "errno", None) == errno.EFBIG or "File too large" in str(e):
+                            raise
+                        logger.debug("Dizin girdisi eklenemedi (%s): %s", dir_src, e)
+
                 for idx, item in enumerate(items_to_copy, 1):
                     src = item["src"]
                     if str(src) in skipped_paths:
@@ -1529,6 +1649,8 @@ class BackupEngine:
                         continue
                     self._notify("kopyalama", t("backup_notify_adding_to_archive", idx=idx, total=len(items_to_copy), dest=str(item['dest_rel'])), current_item=item['name'], processed_count=idx, total_count=len(items_to_copy))
                     arcname = str(item["dest_rel"]).replace("\\", "/")
+                    for dir_src, dir_dest_rel in iter_item_parent_dirs(item):
+                        _add_dir_entry(dir_src, dir_dest_rel)
                     try:
                         if src.is_file() and not src.is_symlink():
                             # Hash, arşive yazılan baytlardan aynı okumada alınır; dosya ön taramadan sonra
@@ -1554,6 +1676,8 @@ class BackupEngine:
 
                 # Boş dizinleri dizin girdisi olarak ekle (ör. ~/.ssh/sockets, vim undodir)
                 for dir_src, dir_dest_rel in empty_dirs:
+                    if str(dir_dest_rel).replace("\\", "/") in added_dirs:
+                        continue
                     try:
                         tar_obj.add(dir_src, arcname=str(dir_dest_rel).replace("\\", "/"), recursive=False)
                     except (OSError, PermissionError, FileNotFoundError) as e:
@@ -1570,41 +1694,81 @@ class BackupEngine:
                 _write_manifest(changed_during_backup)
                 tar_obj.add(meta_staging_dir / "manifest.json", arcname="manifest.json")
 
-            raw_fd = os.open(temp_raw_archive, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
+            def _open_output():
+                if temp_enc_archive is not None:
+                    return EncryptedArchiveWriter(temp_enc_archive, self.password)
+                return open(os.open(temp_raw_archive, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600), "wb")
+
+            if self.password:
+                self._notify("şifreleme", t("backup_notify_encrypting_archive"))
+
+            # Yedekleme öncesi hedef diskte boş alan denetimi
+            if copied_bytes > 0:
+                try:
+                    st_vfs = os.statvfs(self.output_path.parent)
+                    free_dest = st_vfs.f_bavail * st_vfs.f_frsize
+                    hard_min = copied_bytes if self.archive_format == "tar" else min(copied_bytes, 16 * 1024 * 1024)
+                    if free_dest < hard_min:
+                        raise OSError(
+                            errno.ENOSPC,
+                            t(
+                                "backup_err_no_space",
+                                need=format_bytes(hard_min),
+                                free=format_bytes(free_dest),
+                                path=str(self.output_path.parent),
+                            ),
+                        )
+                    if free_dest < copied_bytes:
+                        self._notify(
+                            "uyarı",
+                            t(
+                                "backup_warn_low_space",
+                                need=format_bytes(copied_bytes),
+                                free=format_bytes(free_dest),
+                                path=str(self.output_path.parent),
+                            ),
+                        )
+                except OSError as space_err:
+                    if getattr(space_err, "errno", None) == errno.ENOSPC:
+                        raise
+
             if self.archive_format == "tar.zst":
                 try:
                     import zstandard as zstd
+                except ImportError:
+                    zstd = None
+                if zstd is not None:
                     cctx = zstd.ZstdCompressor(level=DEFAULT_ZSTD_COMPRESSION_LEVEL)
-                    with open(raw_fd, "wb") as f_out:
+                    with _open_output() as f_out:
                         with cctx.stream_writer(f_out) as writer:
                             with tarfile.open(fileobj=writer, mode="w|") as tar_obj:
                                 _populate_tar(tar_obj)
-                except ImportError:
-                    os.close(raw_fd)
-                    temp_raw_archive.unlink(missing_ok=True)
-                    out_gz = Path(str(temp_raw_archive).replace(".tar.zst", ".tar.gz"))
-                    raw_fd = os.open(out_gz, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
-                    with open(raw_fd, "wb") as f_out:
+                else:
+                    # Python zstandard yok: gerçek içerik gzip olacağı için uzantıyı ve manifesti tutarlı güncelle
+                    self.archive_format = "tar.gz"
+                    if ".tar.zst" in str(self.output_path):
+                        self.output_path = Path(str(self.output_path).replace(".tar.zst", ".tar.gz"))
+                    if ".tar.zst" in str(temp_raw_archive):
+                        temp_raw_archive = Path(str(temp_raw_archive).replace(".tar.zst", ".tar.gz"))
+                    if temp_enc_archive is not None and ".tar.zst" in str(temp_enc_archive):
+                        temp_enc_archive = Path(str(temp_enc_archive).replace(".tar.zst", ".tar.gz"))
+                    _write_manifest([])
+                    with _open_output() as f_out:
                         with tarfile.open(fileobj=f_out, mode="w:gz") as tar_obj:
                             _populate_tar(tar_obj)
-                    temp_raw_archive = out_gz
             elif self.archive_format == "tar.gz":
-                with open(raw_fd, "wb") as f_out:
+                with _open_output() as f_out:
                     with tarfile.open(fileobj=f_out, mode="w:gz") as tar_obj:
                         _populate_tar(tar_obj)
             elif self.archive_format == "tar":
-                with open(raw_fd, "wb") as f_out:
+                with _open_output() as f_out:
                     with tarfile.open(fileobj=f_out, mode="w") as tar_obj:
                         _populate_tar(tar_obj)
             else:
-                os.close(raw_fd)
                 raise ValueError(t("archive_err_unsupported_format", path=self.archive_format))
 
-            # 6. Aşama: Şifreleme ve Atomik Yerleştirme
-            if self.password:
-                self._notify("şifreleme", t("backup_notify_encrypting_archive"))
-                temp_enc_archive = self.output_path.parent / f".tmp_enc_{os.getpid()}_{datetime.now().strftime('%H%M%S%f')}_{self.output_path.name}"
-                encrypt_archive(temp_raw_archive, temp_enc_archive, self.password)
+            # 6. Aşama: Atomik Yerleştirme
+            if temp_enc_archive is not None:
                 os.replace(temp_enc_archive, self.output_path)
             else:
                 os.replace(temp_raw_archive, self.output_path)
@@ -1661,7 +1825,7 @@ class BackupEngine:
         vscode_exts = []
 
         for p in pkgs_source:
-            if p.manager in ["pacman", "apt", "dnf", "zypper"]:
+            if p.manager in ["pacman", "apt", "dnf", "zypper", "apk"]:
                 system_pkgs.append(p.name)
             elif p.manager == "flatpak":
                 flatpaks.append(p.app_id or p.name)
@@ -1733,7 +1897,8 @@ class BackupEngine:
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
                     text=True,
-                    timeout=5
+                    timeout=5,
+                    env=clean_subprocess_env(),
                 )
                 if proc.returncode == 0 and proc.stdout.strip():
                     (state_dir / "dconf-settings.ini").write_text(proc.stdout, encoding="utf-8")
@@ -1749,7 +1914,8 @@ class BackupEngine:
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
                     text=True,
-                    timeout=5
+                    timeout=5,
+                    env=clean_subprocess_env(),
                 )
                 if proc.returncode == 0 and proc.stdout.strip() and "no crontab" not in proc.stderr.lower():
                     (state_dir / "crontab.txt").write_text(proc.stdout, encoding="utf-8")
@@ -1781,7 +1947,8 @@ class BackupEngine:
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
                     text=True,
-                    timeout=5
+                    timeout=5,
+                    env=clean_subprocess_env(),
                 )
                 if proc.returncode == 0 and proc.stdout.strip():
                     units = []
@@ -1847,7 +2014,7 @@ class BackupEngine:
         if self.archive_format == "dir":
             if self.output_path.exists():
                 if not self.output_path.is_dir() or any(self.output_path.iterdir()):
-                    raise FileExistsError(f"Hedef dizin zaten mevcut ve boş değil: {self.output_path}")
+                    raise FileExistsError(t("backup_err_dir_exists_not_empty", path=str(self.output_path)))
             safe_copytree(staging_dir, self.output_path, symlinks=True, dirs_exist_ok=True)
             try:
                 os.chmod(self.output_path, 0o700)
@@ -1906,7 +2073,8 @@ class BackupEngine:
                     import subprocess
                     subprocess.run(
                         ["tar", "--zstd", "-cf", str(self.output_path), "-C", str(staging_dir), "."],
-                        check=True
+                        check=True,
+                        env=clean_subprocess_env(),
                     )
                     try:
                         os.chmod(self.output_path, 0o600)
@@ -2056,6 +2224,7 @@ class BackupEngine:
 
                 for _dir_src, inner_rel in walk_empty_dirs(src_path, ignore_filter=ignore_filter, is_custom_path=False):
                     (dst_base / inner_rel if inner_rel is not None else dst_base).mkdir(parents=True, exist_ok=True)
+                copy_dir_modes(src_path, dst_base)
 
                 if cfg.id not in cfg_map:
                     new_cfgs_count += 1
@@ -2115,6 +2284,7 @@ class BackupEngine:
 
                 for _dir_src, inner_rel in walk_empty_dirs(src_path, ignore_filter=ignore_filter, is_custom_path=True):
                     (staging_dir / base_dest_rel / inner_rel if inner_rel is not None else staging_dir / base_dest_rel).mkdir(parents=True, exist_ok=True)
+                copy_dir_modes(src_path, dst_path)
 
                 if cp.path not in custom_map:
                     new_custom_count += 1
@@ -2217,7 +2387,6 @@ class BackupEngine:
                 skip_note=skip_note
             )
             self._notify("tamamlandı", success_msg, current_item=str(final_target), percent=100.0)
-            return final_target
             return final_target
 
         except OSError as e:

@@ -232,7 +232,7 @@ def test_package_restore_cross_distro_filters_untranslated(tmp_path):
     def fake_sub_run(cmd, *args, **kwargs):
         installed_cmds.append(cmd)
         if cmd[0] == "apt-cache":
-            return subprocess.CompletedProcess(cmd, 100, stdout="Package: batcat\n", stderr="W: Unable to locate package cachyos-hello\n")
+            return subprocess.CompletedProcess(cmd, 100, stdout="Package: bat\n", stderr="W: Unable to locate package cachyos-hello\n")
         return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
     with patch("distronomad.restore.subprocess.run", side_effect=fake_sub_run):
@@ -240,7 +240,7 @@ def test_package_restore_cross_distro_filters_untranslated(tmp_path):
 
     assert "untranslated_packages" in results
     assert "cachyos-hello" in results["untranslated_packages"]
-    assert "batcat" in results["installed_packages"]
+    assert "bat" in results["installed_packages"]
     # cachyos-hello kurulum komutuna gitmemeli!
     for cmd in installed_cmds:
         if "install" in cmd:

@@ -9,6 +9,8 @@ import json
 from pathlib import Path
 from typing import Dict, Any, Optional
 
+from distronomad import __version__
+
 
 _CURRENT_LANGUAGE = "tr"
 _DEFAULT_SETTINGS_DIR = Path.home() / ".config" / "distronomad"
@@ -115,7 +117,7 @@ _CURRENT_LANGUAGE = detect_default_language()
 
 
 HELP_MARKDOWN_TR = """
-# 🐧 DistroNomad (Sürüm 0.9.0) - Kullanım ve Dağıtım Taşıma Rehberi
+# 🐧 DistroNomad (Sürüm """ + __version__ + """) - Kullanım ve Dağıtım Taşıma Rehberi
 
 DistroNomad, mevcut Linux dağıtımınızdaki tüm uygulamaları, masaüstü/terminal konfigürasyonlarını, tarayıcı profillerini, Flatpak uygulama verilerini ve kişisel dosyalarınızı kayıpsız bir şekilde yedekleyip, format attıktan sonra kurduğunuz **yeni Linux dağıtımına** tek tıkla aktarmanızı sağlar.
 
@@ -172,7 +174,7 @@ Komut satırından `distronomad` komutu ile ister modern TUI arayüzünü açabi
 """
 
 HELP_MARKDOWN_EN = """
-# 🐧 DistroNomad (Version 0.9.0) - Migration & Configuration Guide
+# 🐧 DistroNomad (Version """ + __version__ + """) - Migration & Configuration Guide
 
 DistroNomad allows you to seamlessly back up all installed applications, desktop/terminal configurations, browser profiles, Flatpak app data, and personal files from your current Linux distribution, and restore them with one click onto a **new Linux distribution** after reformatting or switching distros.
 
@@ -1097,6 +1099,10 @@ TRANSLATIONS: Dict[str, Dict[str, str]] = {
     "driver_block_family": {
         "tr": "Bu dağıtımda denetimli sürücü kurulumu desteklenmiyor.",
         "en": "Checked driver installation is not supported on this distribution."
+    },
+    "driver_block_immutable": {
+        "tr": "Salt okunur / değiştirilemez sistem ({kind}) tespit edildi; çekirdek sürücüsü dağıtımın kendi yöntemiyle (rpm-ostree / transactional-update / Nix yapılandırması) kurulmalıdır.",
+        "en": "Immutable / read-only system ({kind}) detected; kernel drivers must be installed via the distribution's native mechanism (rpm-ostree / transactional-update / Nix configuration)."
     },
     "driver_block_pkg_list": {
         "tr": "Kurulu paket listesi okunamadı; kurulum başarısız olursa geri alınamaz.",
@@ -2369,6 +2375,10 @@ TRANSLATIONS: Dict[str, Dict[str, str]] = {
         "tr": "Zypper kurulumu",
         "en": "Zypper installation"
     },
+    "pm_desc_apk": {
+        "tr": "APK kurulumu",
+        "en": "APK installation"
+    },
     "pm_desc_flatpak": {
         "tr": "Flatpak kurulumu",
         "en": "Flatpak installation"
@@ -2506,6 +2516,42 @@ TRANSLATIONS: Dict[str, Dict[str, str]] = {
     "restore_warn_sudo_no_terminal": {
         "tr": "{pm} kurulumu atlandı: Parolasız sudo yetkisi yok ve etkileşimli terminal bulunmuyor.",
         "en": "{pm} installation skipped: No passwordless sudo privilege and no interactive terminal."
+    },
+    "restore_warn_immutable_system": {
+        "tr": "Salt okunur / değiştirilemez sistem ({kind}) tespit edildi: geleneksel sistem paket kurulumu başarısız olabilir; Flatpak veya dağıtımın kendi aracı (rpm-ostree / transactional-update / Nix) önerilir.",
+        "en": "Immutable / read-only system ({kind}) detected: traditional system package installation may fail; Flatpak or the distro's native tool (rpm-ostree / transactional-update / Nix) is recommended."
+    },
+    "restore_warn_pm_not_installed": {
+        "tr": "{pm} paket yöneticisi bu sistemde kurulu değil; bu grubun kurulumu atlandı.",
+        "en": "Package manager '{pm}' is not installed on this system; skipping this group."
+    },
+    "restore_pm_missing_tag": {
+        "tr": "paket yöneticisi kurulu değil",
+        "en": "package manager not installed"
+    },
+    "restore_warn_flatpak_alternatives": {
+        "tr": "Hedef depoda bulunmayan {count} uygulama için Flatpak alternatifi mevcut: {items}",
+        "en": "Flatpak alternatives available for {count} apps not found in target repo: {items}"
+    },
+    "restore_warn_home_path_changed": {
+        "tr": "Kullanıcı ev dizini değişti ({src_home} -> {target_home}): yapılandırma dosyalarındaki mutlak yollar veya sembolik bağlar güncellenmeyi gerektirebilir.",
+        "en": "User home directory changed ({src_home} -> {target_home}): absolute paths or symlinks inside configuration files may need adjustment."
+    },
+    "restore_warn_browser_profile_sandbox": {
+        "tr": "{app} profili yerel dizine ({native_dir}) aktarıldı ancak sistemde Flatpak/Snap dizini ({sandbox_dir}) bulundu; gerekirse profili o dizine kopyalayın.",
+        "en": "{app} profile was restored to the native path ({native_dir}), but a Flatpak/Snap profile directory ({sandbox_dir}) exists; copy the profile there if needed."
+    },
+    "restore_warn_group_name_diff": {
+        "tr": "Farklı dağıtım ailesi nedeniyle önceki sistem gruplarınızın yeni sistemdeki karşılıkları değişebilir: {hints}",
+        "en": "Due to the different distribution family, some previous user groups may have different names here: {hints}"
+    },
+    "restore_log_cross_distro_configs_unselected": {
+        "tr": "Farklı dağıtım ailesi tespit edildi: {count} dağıtıma duyarlı ses/ekran/servis ayarı güvenlik amacıyla varsayılan olarak seçimsiz bırakıldı ({items}). İstiyorsanız elle işaretleyebilirsiniz.",
+        "en": "Different distribution family detected: {count} distro-sensitive audio/display/service configs were unchecked by default for safety ({items}). You can re-select them manually if desired."
+    },
+    "restore_log_cross_distro_shell_notice": {
+        "tr": "Not: Farklı dağıtım ailesinden {count} kabuk başlangıç dosyası ({items}) seçili; kaynak dağıtıma özgü yollar içeriyorsa geri yükleme sonrası gözden geçirin.",
+        "en": "Note: {count} shell startup file(s) ({items}) from a different distribution family are selected; review them after restore if they reference distro-specific paths."
     },
     "restore_sudo_failed_tag": {
         "tr": "yetki hatası: sudo -n başarısız",
@@ -2656,6 +2702,18 @@ TRANSLATIONS: Dict[str, Dict[str, str]] = {
     "fat32_dir_unsupported_warning": {
         "tr": "Hedef FAT32 dosya sistemi sembolik bağları ve Linux izinlerini desteklemez; arşiv formatı (.tar.zst) önerilir.",
         "en": "Target FAT32 filesystem does not support symlinks and Linux permissions; archive format (.tar.zst) is recommended."
+    },
+    "non_posix_dir_unsupported_warning": {
+        "tr": "Hedef {fs} dosya sistemi sembolik bağları ve Linux izinlerini desteklemez; arşiv formatı (.tar.zst) önerilir.",
+        "en": "Target {fs} filesystem does not support symlinks and Linux permissions; archive format (.tar.zst) is recommended."
+    },
+    "backup_err_no_space": {
+        "tr": "Hedef diskte yedek için yeterli boş alan yok: gereken en az {need}, boş {free} ({path}).",
+        "en": "Not enough free disk space on target for backup: need at least {need}, available {free} ({path})."
+    },
+    "backup_warn_low_space": {
+        "tr": "Uyarı: Hedef diskte boş alan ({free}) sıkıştırılmamış veri boyutundan ({need}) az ({path}). Sıkıştırma yetersiz kalırsa yedek başarısız olabilir.",
+        "en": "Warning: Target disk free space ({free}) is less than uncompressed data size ({need}) ({path}). Backup may fail if compression is insufficient."
     },
     "backup_err_enc_archive_only": {
         "tr": "Şifreleme (AES-256) işlemi yalnızca arşiv formatlarında (.tar.zst / .tar.gz) desteklenmektedir.",
@@ -4185,6 +4243,76 @@ TRANSLATIONS: Dict[str, Dict[str, str]] = {
         "tr": "Doğrulama hatası: {error}",
         "en": "Verification error: {error}"
     },
+    "value_unspecified": {
+        "tr": "belirtilmemiş",
+        "en": "unspecified"
+    },
+    "scan_noun_paket": {
+        "tr": "paket",
+        "en": "package"
+    },
+    "scan_noun_eklenti": {
+        "tr": "eklenti",
+        "en": "extension"
+    },
+    "scan_warn_timeout": {
+        "tr": "{manager} {noun} taraması zaman aşımına uğradı: {error}",
+        "en": "{manager} {noun} scan timed out: {error}"
+    },
+    "scan_warn_unexpected": {
+        "tr": "{manager} {noun} taramasında beklenmeyen hata: {error}",
+        "en": "Unexpected error during {manager} {noun} scan: {error}"
+    },
+    "scan_warn_worker_error": {
+        "tr": "Paket tarayıcı iş parçacığında beklenmeyen hata: {error}",
+        "en": "Unexpected error in package scanner thread: {error}"
+    },
+    "phase_analysis": {"tr": "ANALİZ", "en": "ANALYSIS"},
+    "phase_scan": {"tr": "TARAMA", "en": "SCAN"},
+    "phase_copy": {"tr": "KOPYALAMA", "en": "COPY"},
+    "phase_compress": {"tr": "SIKIŞTIRMA", "en": "COMPRESS"},
+    "phase_encrypt": {"tr": "ŞİFRELEME", "en": "ENCRYPT"},
+    "phase_decrypt": {"tr": "ŞİFRE ÇÖZME", "en": "DECRYPT"},
+    "phase_sync": {"tr": "SENKRONİZASYON", "en": "SYNC"},
+    "phase_done": {"tr": "TAMAMLANDI", "en": "DONE"},
+    "phase_warning": {"tr": "UYARI", "en": "WARNING"},
+    "phase_error": {"tr": "HATA", "en": "ERROR"},
+    "phase_info": {"tr": "BİLGİ", "en": "INFO"},
+    "phase_extract": {"tr": "AÇMA", "en": "EXTRACT"},
+    "phase_configs": {"tr": "KONFİGÜRASYON", "en": "CONFIGS"},
+    "phase_files": {"tr": "DOSYALAR", "en": "FILES"},
+    "phase_packages": {"tr": "PAKETLER", "en": "PACKAGES"},
+    "phase_install": {"tr": "KURULUM", "en": "INSTALL"},
+    "phase_driver": {"tr": "SÜRÜCÜ", "en": "DRIVER"},
+    "phase_merge": {"tr": "BİRLEŞTİRME", "en": "MERGE"},
+    "phase_verify": {"tr": "DOĞRULAMA", "en": "VERIFY"},
+    "phase_rollback": {"tr": "GERİ ALMA", "en": "ROLLBACK"},
+}
+
+
+# İlerleme bildirimlerindeki iç aşama adları (motorların kullandığı sabit kimlikler) ile ekranda gösterilecek
+# etiketlerin çeviri anahtarları
+PHASE_LABEL_KEYS: Dict[str, str] = {
+    "analiz": "phase_analysis",
+    "tarama": "phase_scan",
+    "kopyalama": "phase_copy",
+    "sıkıştırma": "phase_compress",
+    "şifreleme": "phase_encrypt",
+    "şifre_çözme": "phase_decrypt",
+    "senkronizasyon": "phase_sync",
+    "tamamlandı": "phase_done",
+    "uyarı": "phase_warning",
+    "hata": "phase_error",
+    "bilgi": "phase_info",
+    "açma": "phase_extract",
+    "konfigürasyon": "phase_configs",
+    "dosyalar": "phase_files",
+    "paketler": "phase_packages",
+    "kurulum": "phase_install",
+    "sürücü": "phase_driver",
+    "birleştirme": "phase_merge",
+    "dogrulama": "phase_verify",
+    "geri_alma": "phase_rollback",
 }
 
 
@@ -4202,3 +4330,9 @@ def t(key: str, lang: Optional[str] = None, **kwargs) -> str:
         except Exception:
             pass
     return val
+
+
+def phase_label(phase: str) -> str:
+    """İlerleme aşamasının etkin dildeki büyük harfli etiketini döndürür (bilinmeyen aşamada adın kendisi)."""
+    key = PHASE_LABEL_KEYS.get(phase)
+    return t(key) if key else phase.upper()

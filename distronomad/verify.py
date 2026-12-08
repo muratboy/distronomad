@@ -116,7 +116,7 @@ def verify_backup(
                 res.warnings.append(err_text)
                 res.error_message = err_text
         else:
-            base_desc = manifest.base_backup_name or "belirtilmemiş"
+            base_desc = manifest.base_backup_name or t("value_unspecified")
             res.warnings.append(
                 t("verify_warn_base_missing", base=base_desc)
             )

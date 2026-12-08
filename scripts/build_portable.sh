@@ -114,39 +114,40 @@ BIN="${DIR}/distronomad"
 # GUI dosya yöneticisinden çift tıklanıp tıklanmadığını kontrol et
 # Terminal yoksa ve parametre verilmemişse otomatik terminal penceresi aç
 if [ ! -t 0 ] && [ $# -eq 0 ]; then
-    for TERM_CMD in xdg-terminal-exec gnome-terminal konsole alacritty kitty xfce4-terminal mate-terminal xterm; do
+    LAUNCH_SH='cd "$1" && ./run.sh; echo ""; read -n 1 -s -r -p "Kapatmak için bir tuşa basın..."'
+    for TERM_CMD in xdg-terminal-exec ptyxis gnome-terminal konsole alacritty kitty foot wezterm ghostty xfce4-terminal mate-terminal qterminal cosmic-term x-terminal-emulator xterm; do
         if command -v "$TERM_CMD" >/dev/null 2>&1; then
             case "$TERM_CMD" in
-                gnome-terminal|mate-terminal|xfce4-terminal)
-                    exec "$TERM_CMD" -- bash -c "cd '$DIR' && ./run.sh; echo ''; read -n 1 -s -r -p 'Kapatmak için bir tuşa basın...'"
+                xdg-terminal-exec|ptyxis|gnome-terminal|mate-terminal|xfce4-terminal|wezterm|cosmic-term)
+                    exec "$TERM_CMD" -- bash -c "$LAUNCH_SH" _ "$DIR"
                     ;;
-                konsole)
-                    exec "$TERM_CMD" -e bash -c "cd '$DIR' && ./run.sh; echo ''; read -n 1 -s -r -p 'Kapatmak için bir tuşa basın...'"
-                    ;;
-                alacritty|kitty)
-                    exec "$TERM_CMD" -e bash -c "cd '$DIR' && ./run.sh; echo ''; read -n 1 -s -r -p 'Kapatmak için bir tuşa basın...'"
-                    ;;
-                *)
-                    exec "$TERM_CMD" -e "bash" "-c" "cd '$DIR' && ./run.sh; read -n 1 -s -r -p 'Kapatmak için bir tuşa basın...'"
+                konsole|alacritty|kitty|foot|ghostty|qterminal|x-terminal-emulator|xterm|*)
+                    exec "$TERM_CMD" -e bash -c "$LAUNCH_SH" _ "$DIR"
                     ;;
             esac
         fi
     done
 fi
 
-# FAT32 / exFAT USB belleklerdeki 'noexec' korumasını kontrol et
-# Eğer doğrudan çalıştırma başarısız olursa binary'yi /tmp'ye kopyalayıp oradan çalıştır
+# FAT32 / exFAT USB belleklerdeki veya /tmp üzerindeki 'noexec' korumasını kontrol et
+# Doğrudan çalıştırma başarısız olursa sırasıyla XDG_RUNTIME_DIR, /tmp ve ~/.cache altına kopyala
 RUN_BIN="${BIN}"
 if [ ! -x "${BIN}" ] || ! "${BIN}" --version >/dev/null 2>&1; then
-    CACHE_DIR="${XDG_RUNTIME_DIR:-/tmp}/distronomad-${UID:-0}"
-    mkdir -p "${CACHE_DIR}"
-    RUN_BIN="${CACHE_DIR}/distronomad"
-    
-    # Binary değiştiyse veya henüz yoksa kopyala
-    if [ ! -f "${RUN_BIN}" ] || [ "${BIN}" -nt "${RUN_BIN}" ]; then
-        cp -f "${BIN}" "${RUN_BIN}"
-        chmod +x "${RUN_BIN}"
-    fi
+    for CANDIDATE_BASE in "${XDG_RUNTIME_DIR:-}" "/tmp" "${XDG_CACHE_HOME:-${HOME}/.cache}"; do
+        [ -n "${CANDIDATE_BASE}" ] || continue
+        CACHE_DIR="${CANDIDATE_BASE}/distronomad-${UID:-0}"
+        mkdir -p "${CACHE_DIR}" 2>/dev/null || continue
+        chmod 700 "${CACHE_DIR}" 2>/dev/null || true
+        CANDIDATE_BIN="${CACHE_DIR}/distronomad"
+        if [ ! -f "${CANDIDATE_BIN}" ] || [ "${BIN}" -nt "${CANDIDATE_BIN}" ]; then
+            cp -f "${BIN}" "${CANDIDATE_BIN}" 2>/dev/null || continue
+            chmod +x "${CANDIDATE_BIN}" 2>/dev/null || continue
+        fi
+        if "${CANDIDATE_BIN}" --version >/dev/null 2>&1; then
+            RUN_BIN="${CANDIDATE_BIN}"
+            break
+        fi
+    done
 fi
 
 # Argüman verilmemişse varsayılan olarak TUI (Görsel Arayüz) başlat

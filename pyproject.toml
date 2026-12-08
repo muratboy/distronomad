@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "distronomad"
-version = "0.9.0"
+dynamic = ["version"]
 description = "DistroNomad - Seamless Linux Distro Migration, Backup & Dotfiles Manager"
 readme = "README.md"
 requires-python = ">=3.9"
@@ -46,6 +46,10 @@ test = [
 
 [project.scripts]
 distronomad = "distronomad.cli:main"
+
+[tool.setuptools.dynamic]
+# Sürümün tek kaynağı distronomad/__init__.py
+version = {attr = "distronomad.__version__"}
 
 [tool.setuptools.packages.find]
 where = ["."]

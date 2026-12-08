@@ -201,11 +201,16 @@ def test_restore_executes_apt_update_and_install_separately(monkeypatch, tmp_pat
     results = engine.execute_restore(options, target_system_info=target_sys)
     assert "curl" in results["installed_packages"]
 
-    # Verify executed commands: sudo precheck, update, install
+    # Verify executed commands: sudo precheck, update, install (with noninteractive/lock hardening)
     assert len(executed_cmds) == 3
     assert executed_cmds[0] == ["sudo", "-n", "true"]
     assert executed_cmds[1] == ["sudo", "apt-get", "update"]
-    assert executed_cmds[2] == ["sudo", "apt-get", "install", "-y", "--", "curl"]
+    install_cmd = executed_cmds[2]
+    assert install_cmd[0] == "sudo"
+    assert "DEBIAN_FRONTEND=noninteractive" in install_cmd
+    assert "apt-get" in install_cmd
+    assert "DPkg::Lock::Timeout=60" in install_cmd
+    assert install_cmd[-4:] == ["install", "-y", "--", "curl"]
     for c in executed_cmds:
         assert "&&" not in c
 

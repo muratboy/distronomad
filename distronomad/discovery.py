@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import List, Dict, Optional, Tuple, Callable, Any
 from distronomad.models import SystemInfo, PackageItem, ConfigItem, CustomPathItem
 from distronomad.packagemap import get_flatpak_id
+from distronomad.sysutil import clean_subprocess_env
 from distronomad.i18n import t
 
 logger = logging.getLogger(__name__)
@@ -238,7 +239,7 @@ class SystemScanner:
 
         # Taranacak paket yöneticileri
         available = []
-        for pm in ["pacman", "apt", "dnf", "zypper", "flatpak", "snap", "pipx", "cargo", "npm", "code", "codium"]:
+        for pm in ["pacman", "apt", "dnf", "zypper", "apk", "flatpak", "snap", "pipx", "cargo", "npm", "code", "codium"]:
             if shutil.which(pm):
                 available.append(pm)
 
@@ -257,6 +258,14 @@ class SystemScanner:
         # 3. DNF (Fedora / RHEL)
         if "dnf" in target_pms:
             task_defs.append((self._scan_dnf, ()))
+
+        # 3b. Zypper (openSUSE)
+        if "zypper" in target_pms:
+            task_defs.append((self._scan_zypper, ()))
+
+        # 3c. APK (Alpine Linux)
+        if "apk" in target_pms:
+            task_defs.append((self._scan_apk, ()))
 
         # 4. Flatpak (Evrensel)
         if "flatpak" in target_pms:
@@ -280,9 +289,9 @@ class SystemScanner:
 
         # 9. VS Code / VSCodium Eklentileri
         if "code" in target_pms or "vscode" in target_pms:
-            task_defs.append((self._scan_vscode, ("code", "vscode", "VS Code Eklentisi")))
+            task_defs.append((self._scan_vscode, ("code", "vscode", t("cat_vscode_ext"))))
         if "codium" in target_pms:
-            task_defs.append((self._scan_vscode, ("codium", "codium", "VSCodium Eklentisi")))
+            task_defs.append((self._scan_vscode, ("codium", "codium", t("cat_codium_ext"))))
 
         if not task_defs:
             return packages
@@ -296,7 +305,7 @@ class SystemScanner:
                     if res:
                         packages.extend(res)
                 except Exception as e:
-                    logger.warning("Paket tarayıcı iş parçacığında beklenmeyen hata: %s", e)
+                    logger.warning(t("scan_warn_worker_error", error=str(e)))
 
         return packages
 
@@ -314,7 +323,8 @@ class SystemScanner:
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
-                timeout=timeout
+                timeout=timeout,
+                env=clean_subprocess_env(),
             )
             if proc.returncode == 0:
                 return proc.stdout
@@ -322,10 +332,17 @@ class SystemScanner:
         except FileNotFoundError as e:
             logger.debug("%s komutu bulunamadı: %s", manager, e)
         except subprocess.TimeoutExpired as e:
-            logger.warning("%s %s taraması zaman aşımına uğradı: %s", manager, action_noun, e)
+            logger.warning(t("scan_warn_timeout", manager=manager, noun=self._scan_noun(action_noun), error=str(e)))
         except Exception as e:
-            logger.warning("%s %s taramasında beklenmeyen hata: %s", manager, action_noun, e)
+            logger.warning(t("scan_warn_unexpected", manager=manager, noun=self._scan_noun(action_noun), error=str(e)))
         return None
+
+    @staticmethod
+    def _scan_noun(action_noun: str) -> str:
+        """Tarama türünü ("paket", "eklenti") etkin dilde döndürür."""
+        key = f"scan_noun_{action_noun}"
+        noun = t(key)
+        return action_noun if noun == key else noun
 
     def _scan_pacman(self) -> List[PackageItem]:
         pkgs = []
@@ -374,7 +391,8 @@ class SystemScanner:
 
     def _scan_dnf(self) -> List[PackageItem]:
         pkgs = []
-        stdout = self._run_scan_cmd(["dnf", "repoquery", "--userinstalled", "--qf", "%{name} %{version}"], manager="dnf", timeout=15)
+        # DNF5 --qf çıktısına otomatik satır sonu eklemez; \n açıkça belirtilir
+        stdout = self._run_scan_cmd(["dnf", "repoquery", "--userinstalled", "--qf", "%{name} %{version}\n"], manager="dnf", timeout=15)
         if stdout is None:
             return pkgs
         for line in stdout.strip().splitlines():
@@ -394,6 +412,79 @@ class SystemScanner:
                     app_id=flatpak_eq or name,
                     is_selected=True
                 ))
+        return pkgs
+
+    def _scan_apk(self) -> List[PackageItem]:
+        """Alpine Linux kullanıcı tarafından kurulmuş paketlerini (/etc/apk/world veya apk info) tarar."""
+        pkgs = []
+        names: List[str] = []
+        world_file = Path("/etc/apk/world")
+        if world_file.exists():
+            try:
+                for line in world_file.read_text(encoding="utf-8", errors="ignore").splitlines():
+                    entry = line.strip()
+                    if entry and not entry.startswith("#"):
+                        # Sürüm sabitleme operatörlerini ayıkla (ör. foo=1.2-r0, foo>=1.0)
+                        clean_name = entry.split("=", 1)[0].split("<", 1)[0].split(">", 1)[0].split("~", 1)[0].strip()
+                        if clean_name:
+                            names.append(clean_name)
+            except OSError:
+                names = []
+
+        if not names:
+            stdout = self._run_scan_cmd(["apk", "info"], manager="apk", timeout=15)
+            if stdout:
+                names = [line.strip() for line in stdout.splitlines() if line.strip()]
+
+        seen = set()
+        for name in names:
+            if name in seen:
+                continue
+            seen.add(name)
+            flatpak_eq = get_flatpak_id(name)
+            cat_id = self._get_package_category_id(name)
+            cat = t(f"cat_{cat_id}")
+            pkgs.append(PackageItem(
+                name=name,
+                manager="apk",
+                category=cat,
+                category_id=cat_id,
+                app_id=flatpak_eq or name,
+                is_selected=True,
+            ))
+        return pkgs
+
+    def _scan_zypper(self) -> List[PackageItem]:
+        pkgs = []
+        # Durum sütunu: "i+" kullanıcının isteğiyle kurulan, "i" bağımlılık olarak kendiliğinden gelen paket.
+        # --no-refresh: depolar ağdan yenilenmez (root gerektirmez, tarama çevrimdışı da çalışır).
+        stdout = self._run_scan_cmd(
+            ["zypper", "--no-refresh", "--quiet", "search", "--installed-only", "--type", "package"],
+            manager="zypper",
+            timeout=30
+        )
+        if stdout is None:
+            return pkgs
+        seen = set()
+        for line in stdout.splitlines():
+            parts = [p.strip() for p in line.split("|")]
+            if len(parts) < 2 or parts[0] != "i+":
+                continue
+            name = parts[1]
+            if not name or name in seen:
+                continue
+            seen.add(name)
+            flatpak_eq = get_flatpak_id(name)
+            cat_id = self._get_package_category_id(name)
+            cat = t(f"cat_{cat_id}")
+            pkgs.append(PackageItem(
+                name=name,
+                manager="zypper",
+                category=cat,
+                category_id=cat_id,
+                app_id=flatpak_eq or name,
+                is_selected=True
+            ))
         return pkgs
 
     def _scan_flatpak(self) -> List[PackageItem]:
@@ -424,21 +515,27 @@ class SystemScanner:
         if stdout is None:
             return pkgs
         lines = stdout.strip().splitlines()
+        ignored_exact = {"bare", "core", "core18", "core20", "core22", "core24", "snapd"}
+        ignored_prefixes = (
+            "gnome-", "gtk-common-themes", "kf5-", "kf6-",
+            "mesa-", "icon-themes", "sound-themes", "qt5-", "qt6-",
+        )
         # İlk başlık satırını atla
         for line in lines[1:]:
             parts = line.split()
             if parts:
                 name = parts[0]
                 ver = parts[1] if len(parts) > 1 else ""
-                if name not in ["bare", "core", "core20", "core22", "snapd"]:
-                    pkgs.append(PackageItem(
-                        name=name,
-                        manager="snap",
-                        version=ver,
-                        category=t("cat_snap"),
-                        category_id="snap",
-                        is_selected=True
-                    ))
+                if name in ignored_exact or name.startswith(ignored_prefixes):
+                    continue
+                pkgs.append(PackageItem(
+                    name=name,
+                    manager="snap",
+                    version=ver,
+                    category=t("cat_snap"),
+                    category_id="snap",
+                    is_selected=True
+                ))
         return pkgs
 
     def _scan_pipx(self) -> List[PackageItem]:
@@ -563,10 +660,15 @@ class SystemScanner:
         configs: List[ConfigItem] = []
 
         # 1. ~/.config dizini içindekiler
+        # distronomad: kendi ayar/işlem günlüklerini ezmesin;
+        # dconf: ikili veritabanı çalışırken kopyalamak yerine system_state içinde `dconf dump` ile yedeklenir
+        excluded_config_dirs = {"distronomad", "dconf"}
         config_dir = self.home_dir / ".config"
         if config_dir.exists() and config_dir.is_dir():
             try:
                 for entry in sorted(os.scandir(config_dir), key=lambda e: e.name.lower()):
+                    if entry.name in excluded_config_dirs:
+                        continue
                     try:
                         entry_path = Path(entry.path)
                         is_dir = entry.is_dir(follow_symlinks=False)
@@ -684,6 +786,7 @@ class SystemScanner:
             (self.home_dir / ".local/share/plasma", ".local/share/plasma", "theme_desc_plasma", "desktop_kde", True),
             (self.home_dir / ".local/share/color-schemes", ".local/share/color-schemes", "theme_desc_colors", "desktop_kde", True),
             (self.home_dir / ".local/share/kxmlgui5", ".local/share/kxmlgui5", "theme_desc_kxmlgui", "desktop_kde", True),
+            (self.home_dir / ".local/share/kxmlgui6", ".local/share/kxmlgui6", "theme_desc_kxmlgui", "desktop_kde", True),
             (self.home_dir / ".local/share/aurorae", ".local/share/aurorae", "theme_desc_aurorae", "desktop_kde", True),
         ]
         for p, rel, desc_key, cat_id, default_sel in desktop_and_theme_paths:

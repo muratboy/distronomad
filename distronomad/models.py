@@ -64,7 +64,7 @@ class SystemInfo:
 
         # Paket yöneticisi kontrolü
         pms = []
-        for pm in ["pacman", "apt", "dnf", "zypper", "flatpak", "snap", "pipx", "cargo", "npm"]:
+        for pm in ["pacman", "apt", "dnf", "zypper", "apk", "flatpak", "snap", "pipx", "cargo", "npm"]:
             import shutil
             if shutil.which(pm):
                 pms.append(pm)

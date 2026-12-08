@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Before installing such a driver, the TUI and CLI show the packages, the command, the kernels, the Secure Boot state and the risks, and ask for confirmation. Without an interactive terminal the CLI skips the driver step.
 - NVIDIA and Broadcom `wl` packages from the backup's package list are no longer installed directly, in the app or in `restore.sh`. Drivers come only from the live hardware scan through the checked step.
 - On Debian-based systems, drivers are installed with `DEBIAN_FRONTEND=noninteractive` so a debconf prompt cannot stall the installation.
+- The version number is defined only in `distronomad/__init__.py`; `pyproject.toml` and the help text read it from there.
 
 ### Fixed
 - `verify` no longer mistakes nested `manifest.json` files (browser extensions, Widevine) for the backup manifest.
@@ -29,6 +30,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The running-browser warning also covers Snap profiles under `~/snap` (Firefox, Thunderbird, Chromium, Brave, Opera).
 - Restore unpacks archives in `~/.cache/distronomad/tmp` on the home disk instead of `/tmp`, which is a RAM-backed tmpfs limited to half the memory on many distributions (Debian 13, Pardus 25, Fedora, Arch). Large backups no longer fail with "No space left on device"; free space is checked before unpacking and a clear message is shown when it is not enough.
 - The TUI shows restore errors instead of crashing; the error handler it called did not exist.
+- Encrypted backups no longer write an unencrypted copy of the archive to the target disk (such as a USB stick) before encrypting it. The archive is streamed through OpenSSL, only encrypted data reaches the target, and the target no longer needs room for two copies.
+- Directory permissions are preserved: backups record the mode of every directory that holds backed-up files, so `~/.ssh` and `~/.gnupg` come back as `0700` instead of `0755`. Restore, `restore.sh` and append apply them; the owner always keeps full access so read-only source directories cannot make a backup undeletable.
+- After a restore that touches `~/.ssh`, `~/.gnupg`, `~/.password-store`, keyrings, KWallet or `~/.pki`, group and other permissions are removed there, which also repairs backups made with earlier versions.
+- `restore.sh` read the answer to the external-path confirmation from its own file list, so external files were silently skipped. The list is now read from a separate descriptor, and names with trailing spaces or newlines are handled.
+- openSUSE: packages the user installed with zypper are scanned; backups taken on openSUSE previously contained no system packages.
+- The English CLI shows the sudo hint when package installation lacks privileges. Progress phase labels in the CLI and TUI log, scanner warnings, editor extension categories and a few remaining messages are translated.
+- A wrong password that happens to produce valid padding (about 1 in 256 attempts) is reported as a wrong password instead of a corrupted archive.
+- A restore can no longer be rolled back a second time through its other transaction log (`restore_<time>.json` or `last_restore.json`), which could delete files created after the first rollback.
 
 ## [0.9.0] - 2026-11-01
 

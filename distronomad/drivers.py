@@ -21,12 +21,24 @@ from typing import Any, List, Optional, Set, Tuple
 
 from distronomad.i18n import t
 from distronomad.packagemap import detect_distro_family, get_install_command, is_valid_package_name
+from distronomad.sysutil import (
+    clean_subprocess_env,
+    detect_immutable_system,
+    detect_privilege_tool,
+    is_root,
+    which_system_tool,
+)
 
 
 # Testlerde sahte dizinlere yönlendirilebilen sistem yolları
 MODULES_DIR = Path("/lib/modules")
 BOOT_DIR = Path("/boot")
 EFI_DIR = Path("/sys/firmware/efi")
+EFI_UKI_DIRS: Tuple[Path, ...] = (
+    Path("/efi/EFI/Linux"),
+    Path("/boot/efi/EFI/Linux"),
+    Path("/boot/EFI/Linux"),
+)
 LOCKDOWN_FILE = Path("/sys/kernel/security/lockdown")
 SIG_ENFORCE_FILE = Path("/sys/module/module/parameters/sig_enforce")
 SECURE_BOOT_VAR_NAME = "SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c"
@@ -56,7 +68,8 @@ def driver_module_names(package: str) -> Tuple[str, ...]:
     Broadcom wl paketleri b43/brcmsmac sürücülerini devre dışı bırakır."""
     low = (package or "").lower()
     if "nvidia" in low:
-        return ("nvidia", "nvidia-current")
+        # Debian 13+ açık çekirdek modülü nvidia-current-open adıyla kurulur
+        return ("nvidia", "nvidia-current", "nvidia-current-open")
     if low.startswith(("broadcom-wl", "broadcom-sta")):
         return ("wl",)
     return ()
@@ -93,8 +106,22 @@ def _kernel_sort_key(kver: str) -> List[Tuple[int, int, str]]:
     return [(0, int(tok), "") if tok.isdigit() else (1, 0, tok) for tok in re.split(r"(\d+)", kver) if tok]
 
 
+def _has_uki_for_kernel(kver: str) -> bool:
+    """systemd-boot / UKI (Unified Kernel Image) kurulumlarında çekirdek görüntüsünü kontrol eder."""
+    for uki_dir in EFI_UKI_DIRS:
+        try:
+            if not uki_dir.is_dir():
+                continue
+            for entry in uki_dir.iterdir():
+                if entry.is_file() and entry.suffix.lower() == ".efi" and kver in entry.name:
+                    return True
+        except OSError:
+            continue
+    return False
+
+
 def installed_kernels() -> List[str]:
-    """Açılabilir (vmlinuz dosyası olan) çekirdekleri eskiden yeniye sıralı döndürür.
+    """Açılabilir (vmlinuz veya UKI dosyası olan) çekirdekleri eskiden yeniye sıralı döndürür.
     Kaldırılmış çekirdeklerden kalan modül dizinleri sayılmaz."""
     try:
         entries = [p for p in MODULES_DIR.iterdir() if p.is_dir()]
@@ -102,7 +129,9 @@ def installed_kernels() -> List[str]:
         return []
     kernels = [
         p.name for p in entries
-        if (p / "vmlinuz").exists() or (BOOT_DIR / f"vmlinuz-{p.name}").exists()
+        if (p / "vmlinuz").exists()
+        or (BOOT_DIR / f"vmlinuz-{p.name}").exists()
+        or _has_uki_for_kernel(p.name)
     ]
     return sorted(kernels, key=_kernel_sort_key)
 
@@ -142,12 +171,19 @@ def header_package(family: str, kver: str) -> Optional[str]:
 
 
 def _debian_header_metapackage(kver: str) -> Optional[str]:
-    """Çekirdek türünün başlık üst paketi (6.1.0-18-amd64 -> linux-headers-amd64). Kurulu olursa
-    sonraki çekirdek güncellemeleriyle başlıklar da gelir ve DKMS modülü yeni çekirdek için de derler."""
-    parts = kver.split("-", 2)
-    if len(parts) == 3 and parts[2]:
-        return f"linux-headers-{parts[2]}"
-    return None
+    """Çekirdek türünün başlık üst paketini döndürür:
+    - Klasik Debian/Ubuntu: 6.1.0-18-amd64 -> linux-headers-amd64, 6.8.0-45-generic -> linux-headers-generic
+    - Debian 13+ / Pardus 25: 6.12.118+deb13-amd64 -> linux-headers-amd64, 6.12.118+deb13-rt-amd64 -> linux-headers-rt-amd64
+    Kurulu olursa sonraki çekirdek güncellemeleriyle başlıklar da gelir ve DKMS modülü yeni çekirdek için de derler."""
+    if not kver or "-" not in kver:
+        return None
+    m = re.match(r"^[0-9][0-9.+~a-zA-Z]*-(?:[0-9]+-)?([a-zA-Z0-9][a-zA-Z0-9._-]*)$", kver.strip())
+    if not m:
+        return None
+    flavor = m.group(1)
+    if not re.search(r"[a-zA-Z]", flavor):
+        return None
+    return f"linux-headers-{flavor}"
 
 
 def _read_text(path: Path) -> Optional[str]:
@@ -177,7 +213,8 @@ def secure_boot_enabled() -> Optional[bool]:
     except OSError:
         pass
 
-    if shutil.which("mokutil"):
+    mokutil_bin = which_system_tool("mokutil", which_func=shutil.which)
+    if mokutil_bin:
         try:
             proc = subprocess.run(
                 ["mokutil", "--sb-state"],
@@ -185,7 +222,7 @@ def secure_boot_enabled() -> Optional[bool]:
                 stderr=subprocess.PIPE,
                 text=True,
                 timeout=10,
-                env=dict(os.environ, LC_ALL="C"),
+                env=clean_subprocess_env({"LC_ALL": "C"}, include_sbin=True),
             )
             out = f"{proc.stdout}\n{proc.stderr}".lower()
             if "secureboot enabled" in out:
@@ -200,15 +237,19 @@ def secure_boot_enabled() -> Optional[bool]:
 def unsigned_modules_blocked(secure_boot: Optional[bool]) -> Optional[bool]:
     """Çekirdek imzasız (yerelde DKMS/akmods ile derlenen) modülleri reddediyor mu?
     module.sig_enforce veya kernel lockdown etkinse True, lockdown kapalıysa False döner;
-    ikisi de okunamazsa Secure Boot durumuna göre karar verilir (açıksa reddettiği varsayılır)."""
+    lockdown LSM derlenmemiş çekirdeklerde sig_enforce açıkça N/0 ise ve Secure Boot durumu
+    belirlenemediyse False döner; aksi hâlde Secure Boot durumuna göre karar verilir."""
     sig = _read_text(SIG_ENFORCE_FILE)
-    if sig is not None and sig.strip().upper().startswith("Y"):
+    sig_norm = sig.strip().upper() if sig is not None else ""
+    if sig_norm.startswith(("Y", "1")):
         return True
     lock = _read_text(LOCKDOWN_FILE)
     if lock is not None:
         match = re.search(r"\[(\w+)\]", lock)
         if match:
             return match.group(1) != "none"
+    if secure_boot is None and sig_norm.startswith(("N", "0")):
+        return False
     return secure_boot
 
 
@@ -227,17 +268,26 @@ def module_present(kver: str, names: Tuple[str, ...]) -> bool:
 
 
 def find_distro_driver_tool() -> str:
-    """Sistemde dağıtımın kendi sürücü aracı varsa adını döndürür."""
+    """Sistemde dağıtımın kendi sürücü aracı varsa adını döndürür (/usr/sbin dahil)."""
     for tool in _DISTRO_DRIVER_TOOLS:
-        if shutil.which(tool):
+        if which_system_tool(tool, which_func=shutil.which):
             return tool
     return ""
 
 
 def sudo_ready(allow_prompt: bool = True) -> bool:
-    """sudo komutları çalıştırılabilir mi? Parolasız sudo ya da parola sorulabilecek bir terminal gerekir."""
+    """Yönetici komutları çalıştırılabilir mi? Root oturumu, parolasız sudo/doas ya da etkileşimli terminal gerekir."""
+    if is_root():
+        return True
+    priv = detect_privilege_tool() or "sudo"
     try:
-        proc = subprocess.run(["sudo", "-n", "true"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+        proc = subprocess.run(
+            [priv, "-n", "true"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+            env=clean_subprocess_env(),
+        )
         if proc.returncode == 0:
             return True
     except Exception:
@@ -268,7 +318,7 @@ def package_available(pm: str, name: str) -> Optional[bool]:
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             timeout=120,
-            env=dict(os.environ, LC_ALL="C"),
+            env=clean_subprocess_env({"LC_ALL": "C"}, include_sbin=True),
         )
     except Exception:
         return None
@@ -295,7 +345,7 @@ def installed_package_set(pm: str) -> Optional[Set[str]]:
             stderr=subprocess.PIPE,
             text=True,
             timeout=120,
-            env=dict(os.environ, LC_ALL="C"),
+            env=clean_subprocess_env({"LC_ALL": "C"}, include_sbin=True),
         )
     except Exception:
         return None
@@ -391,6 +441,11 @@ def build_driver_plan(recommended: List[str], family: str, package_manager: str)
 
     if family not in _SUPPORTED_FAMILIES or not pm:
         plan.blockers.append(t("driver_block_family"))
+        return plan
+
+    immutable_kind = detect_immutable_system()
+    if immutable_kind:
+        plan.blockers.append(t("driver_block_immutable", kind=immutable_kind))
         return plan
 
     blocked = unsigned_modules_blocked(plan.secure_boot)

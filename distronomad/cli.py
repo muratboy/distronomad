@@ -8,6 +8,7 @@ import os
 import json
 import argparse
 import getpass
+import subprocess
 from pathlib import Path
 from typing import Optional, Any
 from rich.console import Console
@@ -24,9 +25,11 @@ from distronomad.automation import get_timer_status, enable_timer, disable_timer
 from distronomad.hardware import scan_hardware_profile, is_hardware_profile_different
 from distronomad.drivers import build_driver_plan, describe_driver_plan, resolve_driver_target
 from distronomad.crypto import is_encrypted_file
+from distronomad.sysutil import is_root, detect_privilege_tool, clean_subprocess_env
 from rich.markup import escape
 from distronomad.i18n import (
     t,
+    phase_label,
     get_current_language,
     set_current_language,
     detect_default_language,
@@ -269,7 +272,7 @@ def cmd_backup(args):
             base_backup_path=base_path
         )
         if risk.has_risk:
-            if risk.reason == "fat32_dir_unsupported":
+            if risk.reason in ("fat32_dir_unsupported", "non_posix_dir_unsupported"):
                 if not force:
                     console.print(f"[bold yellow]⚠️  {risk.message}[/bold yellow]")
                     console.print(f"[bold red]✖ {t('cli_fat32_dir_unsupported')}[/bold red]")
@@ -297,7 +300,7 @@ def cmd_backup(args):
         console.print(f"[bold cyan]{t('cli_backup_starting', dest=output_path, format=fmt)}[/bold cyan]")
 
         def progress_callback(update):
-            console.print(f"[{update.phase.upper()}] {update.message}")
+            console.print(f"[{phase_label(update.phase)}] {update.message}")
 
         password = resolve_cli_password(
             getattr(args, "password", None),
@@ -455,7 +458,7 @@ def cmd_append(args):
             base_backup_path=None
         )
         if risk.has_risk:
-            if risk.reason == "fat32_dir_unsupported":
+            if risk.reason in ("fat32_dir_unsupported", "non_posix_dir_unsupported"):
                 if not force:
                     console.print(f"[bold yellow]⚠️  {risk.message}[/bold yellow]")
                     console.print(f"[bold red]✖ {t('cli_fat32_dir_unsupported')}[/bold red]")
@@ -482,7 +485,7 @@ def cmd_append(args):
         console.print(f"[bold cyan]{t('cli_append_starting', dest=backup_path)}[/bold cyan]")
 
         def progress_callback(update):
-            console.print(f"[{update.phase.upper()}] {update.message}")
+            console.print(f"[{phase_label(update.phase)}] {update.message}")
 
         password = resolve_cli_password(
             getattr(args, "password", None),
@@ -611,8 +614,27 @@ def cmd_restore(args):
             allow_root_paths=allow_ext
         )
 
+        # CLI etkileşimli oturumda paket/sürücü kurulumundan önce sudo biletini canlı tty üzerinden al
+        # (aksi hâlde RestoreEngine içindeki stderr=PIPE sudo parola istemini gizler)
+        needs_cli_priv = (
+            not args.dry_run
+            and not is_root()
+            and ((not args.configs_only and bool(manifest.packages)) or install_drivers)
+            and bool(sys.stdin and hasattr(sys.stdin, "isatty") and sys.stdin.isatty())
+        )
+        if needs_cli_priv:
+            priv_tool = detect_privilege_tool()
+            if priv_tool == "sudo":
+                try:
+                    chk = subprocess.run(["sudo", "-n", "true"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3, env=clean_subprocess_env())
+                    if chk.returncode != 0:
+                        console.print(f"[bold yellow]{t('sudo_terminal_prompt')}[/bold yellow]")
+                        subprocess.run(["sudo", "-v"], env=clean_subprocess_env())
+                except Exception:
+                    pass
+
         def progress_callback(update):
-            console.print(f"[{update.phase.upper()}] {update.message}")
+            console.print(f"[{phase_label(update.phase)}] {update.message}")
 
         engine.progress_callback = progress_callback
         try:
@@ -652,13 +674,9 @@ def cmd_restore(args):
         if results.get("transaction_file"):
             console.print(f"  • [cyan]{t('cli_restore_tx_log')}[/cyan] {results['transaction_file']}")
 
-        # Sudo yetki uyarısı (B-9)
-        sudo_failed = any("sudo -n başarısız" in str(fp) or "yetki hatası" in str(fp) for fp in results.get("failed_packages", []))
-        if not sudo_failed:
-            for w in results.get("warnings", []):
-                if "Parolasız sudo yetkisi yok" in w:
-                    sudo_failed = True
-                    break
+        # Sudo yetki uyarısı (B-9): motorun eklediği etiket arayüz dilinden bağımsız tanınır
+        sudo_tags = [t("restore_sudo_failed_tag", lang=lang) for lang in ("tr", "en")]
+        sudo_failed = any(tag in str(fp) for fp in results.get("failed_packages", []) for tag in sudo_tags)
         if sudo_failed:
             console.print(f"[bold yellow]⚠ {t('cli_restore_sudo_warning')}[/bold yellow]")
 

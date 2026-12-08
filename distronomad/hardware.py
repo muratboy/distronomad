@@ -5,12 +5,74 @@ Dağıtım değişiminde GPU, Wi-Fi, Ses ve mikro kod sürücü gereksinimlerini
 
 from __future__ import annotations
 import os
+import re
 import shutil
 import subprocess
 from dataclasses import dataclass, field, asdict
+from pathlib import Path
 from typing import List, Dict, Any, Tuple
 
 from distronomad.i18n import t
+from distronomad.sysutil import clean_subprocess_env, which_system_tool
+
+
+def classify_nvidia_generation(gpus: List[str]) -> str:
+    """
+    NVIDIA GPU model adına göre mimari sınıfını tahmin eder:
+    - "blackwell": RTX 50xx / GB20x (yalnızca açık çekirdek modülü ile çalışır)
+    - "legacy": Kepler/Fermi/Tesla (GT 6xx/7xx, GTX 6xx/7xx Kepler, GK/GF serisi)
+    - "modern": Maxwell/Pascal/Turing/Ampere/Ada veya bilinmeyen NVIDIA
+    """
+    joined = " ".join(gpus or []).lower()
+    if re.search(r"\b(?:rtx\s*50[0-9]{2}|rtx\s*pro\s*[0-9]{4}\s*blackwell|gb20[0-9]|b[12]00)\b", joined):
+        return "blackwell"
+    if re.search(r"\b(?:gtx\s*[4567][0-9]{2}\b|gt\s*[4567][0-9]{2}\b|gk[0-9]{3}|gf[0-9]{3}|quadro\s*k[0-9]{3,4})", joined):
+        # GTX 750 / 750 Ti Maxwell'dir, modern sürücü destekler
+        if not re.search(r"\bgtx\s*750\b", joined):
+            return "legacy"
+    return "modern"
+
+
+def _scan_pci_sysfs_fallback() -> Tuple[List[str], List[str]]:
+    """lspci kurulu olmadığında /sys/bus/pci/devices üzerinden GPU ve Wi-Fi satıcılarını okur."""
+    gpus: List[str] = []
+    wifi: List[str] = []
+    pci_root = Path("/sys/bus/pci/devices")
+    if not pci_root.is_dir():
+        return gpus, wifi
+    vendor_names = {
+        "0x10de": "NVIDIA GPU (PCI)",
+        "0x1002": "AMD Radeon GPU (PCI)",
+        "0x8086": "Intel Graphics (PCI)",
+    }
+    wifi_vendors = {
+        "0x8086": "Intel Wi-Fi Controller (PCI)",
+        "0x14e4": "Broadcom Wireless Controller (PCI)",
+        "0x10ec": "Realtek Wireless Controller (PCI)",
+        "0x168c": "Qualcomm Atheros Wireless Controller (PCI)",
+        "0x17cb": "Qualcomm Wireless Controller (PCI)",
+        "0x14c3": "MediaTek Wireless Controller (PCI)",
+    }
+    try:
+        for dev in pci_root.iterdir():
+            try:
+                cls = (dev / "class").read_text(encoding="utf-8", errors="ignore").strip().lower()
+                vendor = (dev / "vendor").read_text(encoding="utf-8", errors="ignore").strip().lower()
+            except OSError:
+                continue
+            # 0x0300xx = VGA, 0x0302xx = 3D controller, 0x0380xx = Display controller
+            if cls.startswith(("0x0300", "0x0302", "0x0380")):
+                label = vendor_names.get(vendor)
+                if label and label not in gpus:
+                    gpus.append(label)
+            # 0x0280xx = Network controller (Wi-Fi)
+            elif cls.startswith("0x0280"):
+                label = wifi_vendors.get(vendor)
+                if label and label not in wifi:
+                    wifi.append(label)
+    except OSError:
+        pass
+    return gpus, wifi
 
 
 @dataclass
@@ -57,9 +119,17 @@ def scan_hardware_profile() -> HardwareProfile:
     gpus: List[str] = []
     wifi_devices: List[str] = []
 
-    if shutil.which("lspci"):
+    lspci_bin = which_system_tool("lspci", which_func=shutil.which)
+    if lspci_bin:
         try:
-            res = subprocess.run(["lspci"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=5)
+            res = subprocess.run(
+                ["lspci"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=5,
+                env=clean_subprocess_env(include_sbin=True),
+            )
             if res.returncode == 0:
                 for line in res.stdout.splitlines():
                     lower_line = line.lower()
@@ -76,7 +146,13 @@ def scan_hardware_profile() -> HardwareProfile:
         except Exception:
             pass
 
-    # lspci yoksa veya GPU boşsa /sys/class/drm fallback
+    # lspci yoksa veya GPU boşsa /sys/bus/pci/devices ve /sys/class/drm fallback
+    if not gpus:
+        pci_gpus, pci_wifi = _scan_pci_sysfs_fallback()
+        gpus.extend(pci_gpus)
+        if not wifi_devices:
+            wifi_devices.extend(pci_wifi)
+
     if not gpus and os.path.exists("/sys/class/drm"):
         try:
             for card in os.listdir("/sys/class/drm"):
@@ -142,19 +218,39 @@ def scan_hardware_profile() -> HardwareProfile:
         recommendations["debian"].append("intel-microcode")
         recommendations["fedora"].append("microcode_ctl")
 
-    # GPU Sürücü Önerileri
-    if gpu_vendor in ["nvidia", "hybrid"]:
-        recommendations["arch"].extend(["nvidia-dkms", "nvidia-utils"])
-        recommendations["debian"].extend(["nvidia-driver", "firmware-misc-nonfree"])
-        recommendations["fedora"].extend(["akmod-nvidia", "xorg-x11-drv-nvidia"])
-        recommendations["suse"].extend(["nvidia-driver-G06-kmp-default"])
-    elif gpu_vendor == "amd":
-        recommendations["arch"].extend(["vulkan-radeon", "mesa"])
-        recommendations["debian"].extend(["mesa-vulkan-drivers", "libgl1-mesa-dri"])
-        recommendations["fedora"].extend(["mesa-vulkan-drivers"])
-    elif gpu_vendor == "intel":
-        recommendations["arch"].extend(["vulkan-intel", "intel-media-driver"])
-        recommendations["debian"].extend(["intel-media-va-driver", "mesa-vulkan-drivers"])
+    # GPU Sürücü Önerileri (hibrit sistemlerde hem harici NVIDIA hem dahili iGPU paketleri eklenir)
+    def _add_unique(fam: str, pkgs: List[str]) -> None:
+        for p in pkgs:
+            if p not in recommendations[fam]:
+                recommendations[fam].append(p)
+
+    if has_nvidia:
+        nv_gen = classify_nvidia_generation(gpus)
+        if nv_gen == "blackwell":
+            # RTX 50xx / Blackwell yalnızca açık çekirdek modülünü destekler
+            _add_unique("arch", ["nvidia-open-dkms", "nvidia-utils"])
+            _add_unique("debian", ["nvidia-open-kernel-dkms", "nvidia-driver", "firmware-misc-nonfree"])
+            _add_unique("fedora", ["akmod-nvidia", "xorg-x11-drv-nvidia"])
+            _add_unique("suse", ["nvidia-open-driver-G06-signed-kmp-default"])
+        elif nv_gen == "legacy":
+            # Kepler/Fermi kartlar güncel NVIDIA sürücüsüyle çalışmaz; açık kaynak nouveau korunur
+            _add_unique("arch", ["mesa"])
+            _add_unique("debian", ["mesa-vulkan-drivers", "libgl1-mesa-dri"])
+            _add_unique("fedora", ["mesa-vulkan-drivers"])
+        else:
+            _add_unique("arch", ["nvidia-dkms", "nvidia-utils"])
+            _add_unique("debian", ["nvidia-driver", "firmware-misc-nonfree"])
+            _add_unique("fedora", ["akmod-nvidia", "xorg-x11-drv-nvidia"])
+            _add_unique("suse", ["nvidia-driver-G06-kmp-default"])
+
+    if has_amd:
+        _add_unique("arch", ["vulkan-radeon", "mesa"])
+        _add_unique("debian", ["mesa-vulkan-drivers", "libgl1-mesa-dri"])
+        _add_unique("fedora", ["mesa-vulkan-drivers"])
+    if has_intel:
+        _add_unique("arch", ["vulkan-intel", "intel-media-driver"])
+        _add_unique("debian", ["intel-media-va-driver", "mesa-vulkan-drivers"])
+        _add_unique("fedora", ["mesa-vulkan-drivers"])
 
     # Broadcom Wi-Fi Önerileri
     if any("broadcom" in w.lower() for w in wifi_devices):

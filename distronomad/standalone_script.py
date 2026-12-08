@@ -238,6 +238,75 @@ detect_current_os() {
     fi
 }
 
+# Yeni oluşturulan dizinlere yedekteki izinlerini uygular (ör. ~/.ssh 0700). Argümanlar (kaynak, hedef) çiftleridir.
+# Dosyalar kopyalandıktan sonra çağrılır; sahibinin rwx izni açık tutulur (salt okunur dizinler silinemez kalmasın).
+apply_dir_modes() {
+    local mode_octal=""
+    while [[ $# -ge 2 ]]; do
+        if ! chmod --reference="$1" "$2" 2>/dev/null; then
+            # BusyBox / Alpine chmod --reference desteklemeyebilir; stat ile sekizlik moda düş
+            mode_octal="$(stat -c '%a' "$1" 2>/dev/null || true)"
+            if [[ -n "$mode_octal" ]]; then
+                chmod "$mode_octal" "$2" 2>/dev/null || true
+            fi
+        fi
+        chmod u+rwx "$2" 2>/dev/null || true
+        shift 2
+    done
+}
+
+# BusyBox / GNU uyumlu yol çözümleme yardımcısı (realpath -m desteklenmiyorsa boş döner)
+resolve_path_safe() {
+    if command -v realpath &>/dev/null; then
+        realpath -m -- "$1" 2>/dev/null || true
+    fi
+}
+
+# Root oturumu, sudo veya doas durumuna göre yönetici komutu çalıştırıcı
+run_priv() {
+    if [[ "${EUID:-$(id -u)}" -eq 0 ]]; then
+        "$@"
+    elif command -v sudo &>/dev/null; then
+        sudo "$@"
+    elif command -v doas &>/dev/null; then
+        doas "$@"
+    else
+        log_error "Yönetici yetkisi için sudo veya doas bulunamadı." "Neither sudo nor doas found for elevated privileges."
+        return 1
+    fi
+}
+
+# SELinux enforcing sistemlerde geri yüklenen ev dizini dosyalarının bağlamını onarır
+relabel_selinux_home() {
+    if [[ "$DRY_RUN" = true ]]; then
+        return
+    fi
+    if [[ -r /sys/fs/selinux/enforce ]] && [[ "$(cat /sys/fs/selinux/enforce 2>/dev/null || true)" = "1" ]]; then
+        if command -v restorecon &>/dev/null; then
+            restorecon -RF -- "${TARGET_HOME}" 2>/dev/null || true
+        fi
+    fi
+}
+
+# Yedekten gelen kimlik bilgisi dizinlerini yalnızca sahibine açık yapar: ssh ve gpg grup/diğer erişimini reddeder.
+# Eski yedeklerden veya önceden yanlış izinle oluşmuş dizinlerden gelen izinleri de düzeltir.
+restrict_sensitive_dirs() {
+    local rel target_dir
+    for rel in .ssh .gnupg .password-store .local/share/keyrings .local/share/kwalletd .pki; do
+        if [[ ! -e "${CONFIGS_DIR}/${rel}" && ! -e "${CUSTOM_DIR}/home/${rel}" ]]; then
+            continue
+        fi
+        target_dir="${TARGET_HOME}/${rel}"
+        if [[ -d "${target_dir}" && ! -L "${target_dir}" ]]; then
+            if [[ "$DRY_RUN" = true ]]; then
+                log_info "[DRY-RUN] Yalnızca sahibine açık yapılacak: ${target_dir}" "[DRY-RUN] Will be made accessible to the owner only: ${target_dir}"
+            else
+                chmod -R go-rwx "${target_dir}" 2>/dev/null || true
+            fi
+        fi
+    done
+}
+
 restore_configs() {
     echo ""
     if [[ "$SCRIPT_LANG" = "tr" ]]; then
@@ -254,18 +323,18 @@ restore_configs() {
     local timestamp
     timestamp=$(date +%Y%m%d_%H%M%S)
     local resolved_home=""
-    if command -v realpath &>/dev/null; then
-        resolved_home="$(realpath -m -- "${TARGET_HOME}")"
-    fi
+    resolved_home="$(resolve_path_safe "${TARGET_HOME}")"
 
-    # Dizinleri ve dosyaları hedef HOME dizinine kopyala
-    find "${CONFIGS_DIR}" -mindepth 1 | while read -r src_item; do
+    # Dizinleri ve dosyaları hedef HOME dizinine kopyala (liste fd 3'ten okunur: döngüdeki sorular terminali okur,
+    # NUL ayracıyla boşluk veya satır sonu içeren adlar da bozulmaz)
+    local new_dirs=()
+    while IFS= read -r -d '' src_item <&3; do
         rel_path="${src_item#"${CONFIGS_DIR}"/}"
         target_item="${TARGET_HOME}/${rel_path}"
 
         if [[ -n "${resolved_home}" ]]; then
-            resolved_target="$(realpath -m -- "${target_item}")"
-            if [[ "${resolved_target}" != "${resolved_home}"/* ]]; then
+            resolved_target="$(resolve_path_safe "${target_item}")"
+            if [[ -n "${resolved_target}" && "${resolved_target}" != "${resolved_home}"/* ]]; then
                 log_warn "Güvenlik uyarısı: Hedef ev dizini dışına çıkma engellendi, atlandı: ${target_item}" "Security warning: Directory traversal outside target home prevented, skipped: ${target_item}"
                 continue
             fi
@@ -289,6 +358,7 @@ restore_configs() {
             if [[ "$DRY_RUN" = true ]]; then
                 log_info "[DRY-RUN] Dizin oluşturulacak: ${target_item}" "[DRY-RUN] Directory will be created: ${target_item}"
             else
+                [[ -d "${target_item}" ]] || new_dirs+=("${src_item}" "${target_item}")
                 mkdir -p "${target_item}"
             fi
         elif [[ -f "${src_item}" || -L "${src_item}" ]]; then
@@ -314,7 +384,10 @@ restore_configs() {
                 cp -a "${src_item}" "${target_item}"
             fi
         fi
-    done
+    done 3< <(find "${CONFIGS_DIR}" -mindepth 1 -print0)
+    apply_dir_modes "${new_dirs[@]}"
+    restrict_sensitive_dirs
+    relabel_selinux_home
 
     log_success "Konfigürasyonlar başarıyla ${TARGET_HOME} dizinine aktarıldı!" "Configurations successfully restored to ${TARGET_HOME}!"
 }
@@ -338,17 +411,16 @@ restore_custom_files() {
     # 1. Ev dizinine göreli dosyalar (custom/home)
     if [[ -d "${CUSTOM_DIR}/home" ]]; then
         local resolved_home=""
-        if command -v realpath &>/dev/null; then
-            resolved_home="$(realpath -m -- "${TARGET_HOME}")"
-        fi
+        resolved_home="$(resolve_path_safe "${TARGET_HOME}")"
 
-        find "${CUSTOM_DIR}/home" -mindepth 1 | while read -r src_item; do
+        local new_dirs=()
+        while IFS= read -r -d '' src_item <&3; do
             rel_path="${src_item#"${CUSTOM_DIR}"/home/}"
             target_item="${TARGET_HOME}/${rel_path}"
 
             if [[ -n "${resolved_home}" ]]; then
-                resolved_target="$(realpath -m -- "${target_item}")"
-                if [[ "${resolved_target}" != "${resolved_home}"/* ]]; then
+                resolved_target="$(resolve_path_safe "${target_item}")"
+                if [[ -n "${resolved_target}" && "${resolved_target}" != "${resolved_home}"/* ]]; then
                     log_warn "Güvenlik uyarısı: Hedef ev dizini dışına çıkma engellendi, atlandı: ${target_item}" "Security warning: Directory traversal outside target home prevented, skipped: ${target_item}"
                     continue
                 fi
@@ -372,6 +444,7 @@ restore_custom_files() {
                 if [[ "$DRY_RUN" = true ]]; then
                     log_info "[DRY-RUN] Dizin oluşturulacak: ${target_item}" "[DRY-RUN] Directory will be created: ${target_item}"
                 else
+                    [[ -d "${target_item}" ]] || new_dirs+=("${src_item}" "${target_item}")
                     mkdir -p "${target_item}"
                 fi
             elif [[ -f "${src_item}" || -L "${src_item}" ]]; then
@@ -397,18 +470,21 @@ restore_custom_files() {
                     cp -a "${src_item}" "${target_item}"
                 fi
             fi
-        done
+        done 3< <(find "${CUSTOM_DIR}/home" -mindepth 1 -print0)
+        apply_dir_modes "${new_dirs[@]}"
+        restrict_sensitive_dirs
+        relabel_selinux_home
     fi
 
     # 2. Mutlak sistem yolları (custom/root)
     if [[ -d "${CUSTOM_DIR}/root" ]]; then
         local is_custom_target=false
         local resolved_target_home=""
-        if command -v realpath &>/dev/null; then
-            resolved_target_home="$(realpath -m -- "${TARGET_HOME}")"
+        resolved_target_home="$(resolve_path_safe "${TARGET_HOME}")"
+        if [[ -n "${resolved_target_home}" ]]; then
             local real_home_resolved
-            real_home_resolved="$(realpath -m -- "${HOME}")"
-            if [[ -n "${resolved_target_home}" && "${resolved_target_home}" != "${real_home_resolved}" ]]; then
+            real_home_resolved="$(resolve_path_safe "${HOME}")"
+            if [[ -n "${real_home_resolved}" && "${resolved_target_home}" != "${real_home_resolved}" ]]; then
                 is_custom_target=true
             fi
         fi
@@ -416,7 +492,9 @@ restore_custom_files() {
             is_custom_target=true
         fi
 
-        find "${CUSTOM_DIR}/root" -mindepth 1 | while read -r src_item; do
+        # Liste fd 3'ten okunur: aşağıdaki onay sorusu stdin'den (terminal) okur, sıradaki dosya yolunu yutmaz
+        local new_dirs=()
+        while IFS= read -r -d '' src_item <&3; do
             rel_path="${src_item#"${CUSTOM_DIR}"/root/}"
             target_item="/${rel_path}"
 
@@ -484,6 +562,7 @@ restore_custom_files() {
                 if [[ "$DRY_RUN" = true ]]; then
                     log_info "[DRY-RUN] Dizin oluşturulacak: ${target_item}" "[DRY-RUN] Directory will be created: ${target_item}"
                 else
+                    [[ -d "${target_item}" ]] || new_dirs+=("${src_item}" "${target_item}")
                     mkdir -p "${target_item}"
                 fi
             elif [[ -f "${src_item}" || -L "${src_item}" ]]; then
@@ -509,7 +588,8 @@ restore_custom_files() {
                     cp -a "${src_item}" "${target_item}"
                 fi
             fi
-        done
+        done 3< <(find "${CUSTOM_DIR}/root" -mindepth 1 -print0)
+        apply_dir_modes "${new_dirs[@]}"
     fi
 
     log_success "Özel dosyalar ve klasörler aktarıldı!" "Custom files and folders restored!"
@@ -568,16 +648,19 @@ install_packages() {
                 local cmd=()
                 case "${DETECTED_PM}" in
                     pacman)
-                        cmd=(sudo pacman -S --needed --noconfirm -- "${valid_pkgs[@]}")
+                        cmd=(pacman -S --needed --noconfirm -- "${valid_pkgs[@]}")
                         ;;
                     apt)
-                        cmd=(sudo apt-get install -y -- "${valid_pkgs[@]}")
+                        cmd=(apt-get install -y -- "${valid_pkgs[@]}")
                         ;;
                     dnf)
-                        cmd=(sudo dnf install -y -- "${valid_pkgs[@]}")
+                        cmd=(dnf install -y -- "${valid_pkgs[@]}")
                         ;;
                     zypper)
-                        cmd=(sudo zypper install -y -- "${valid_pkgs[@]}")
+                        cmd=(zypper --non-interactive install -y -- "${valid_pkgs[@]}")
+                        ;;
+                    apk)
+                        cmd=(apk add -- "${valid_pkgs[@]}")
                         ;;
                 esac
 
@@ -609,17 +692,19 @@ install_packages() {
                         fi
 
                         if [[ "$run_install" = true ]]; then
+                            export DEBIAN_FRONTEND=noninteractive
+                            export NEEDRESTART_MODE=a
                             if [[ "${DETECTED_PM}" = "apt" ]]; then
                                 if [[ "$SCRIPT_LANG" = "tr" ]]; then
-                                    sudo apt-get update || log_warn "apt-get update başarısız oldu."
+                                    run_priv apt-get update || log_warn "apt-get update başarısız oldu."
                                 else
-                                    sudo apt-get update || log_warn "apt-get update failed."
+                                    run_priv apt-get update || log_warn "apt-get update failed."
                                 fi
                             fi
 
                             local failed_pkgs=()
                             set +e
-                            "${cmd[@]}"
+                            run_priv "${cmd[@]}"
                             local batch_rc=$?
                             if [[ $batch_rc -eq 0 ]]; then
                                 log_success "Tüm sistem paketleri başarıyla kuruldu." "All system packages installed successfully."
@@ -629,22 +714,25 @@ install_packages() {
                                     local single_cmd=()
                                     case "${DETECTED_PM}" in
                                         pacman)
-                                            single_cmd=(sudo pacman -S --needed --noconfirm -- "$p")
+                                            single_cmd=(pacman -S --needed --noconfirm -- "$p")
                                             ;;
                                         apt)
-                                            single_cmd=(sudo apt-get install -y -- "$p")
+                                            single_cmd=(apt-get install -y -- "$p")
                                             ;;
                                         dnf)
-                                            single_cmd=(sudo dnf install -y -- "$p")
+                                            single_cmd=(dnf install -y -- "$p")
                                             ;;
                                         zypper)
-                                            single_cmd=(sudo zypper install -y -- "$p")
+                                            single_cmd=(zypper --non-interactive install -y -- "$p")
+                                            ;;
+                                        apk)
+                                            single_cmd=(apk add -- "$p")
                                             ;;
                                     esac
 
                                     if [[ ${#single_cmd[@]} -gt 0 ]]; then
                                         log_info "Paket kuruluyor: $p" "Installing package: $p"
-                                        if "${single_cmd[@]}"; then
+                                        if run_priv "${single_cmd[@]}"; then
                                             log_success "Kuruldu: $p" "Installed: $p"
                                         else
                                             log_warn "Kurulamadı: $p" "Failed to install: $p"
@@ -706,9 +794,9 @@ install_packages() {
                         fi
                         log_info "Flatpak kuruluyor: $fp" "Installing Flatpak: $fp"
                         if [[ "$SCRIPT_LANG" = "tr" ]]; then
-                            flatpak install -y flathub -- "$fp" || log_warn "$fp kurulamadı."
+                            flatpak install --noninteractive -y flathub -- "$fp" || log_warn "$fp kurulamadı."
                         else
-                            flatpak install -y flathub -- "$fp" || log_warn "Failed to install $fp."
+                            flatpak install --noninteractive -y flathub -- "$fp" || log_warn "Failed to install $fp."
                         fi
                     done
                 fi

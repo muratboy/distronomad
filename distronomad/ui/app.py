@@ -43,13 +43,19 @@ from distronomad.models import (
 )
 from distronomad.discovery import SystemScanner, get_dir_size_and_count, KNOWN_CONFIG_CATEGORIES, find_running_browsers
 from distronomad.backup import BackupEngine, read_manifest_from_backup, scan_and_compare_entries, check_fat32_risk
-from distronomad.restore import RestoreEngine, rollback_restore
+from distronomad.restore import (
+    RestoreEngine,
+    rollback_restore,
+    is_cross_distro_sensitive_config,
+    is_cross_distro_shell_config,
+)
 from distronomad.crypto import is_encrypted_file
 from distronomad.diff_utils import compare_backup_with_host
 from distronomad.automation import get_timer_status
 from distronomad.hardware import scan_hardware_profile, is_hardware_profile_different
 from distronomad.drivers import build_driver_plan, describe_driver_plan, resolve_driver_target
 from distronomad.packagemap import detect_distro_family
+from distronomad.sysutil import is_root, detect_privilege_tool, clean_subprocess_env
 from distronomad.ui.modal import (
     FilePickerModal,
     PasswordModal,
@@ -64,6 +70,7 @@ from distronomad.ui.modal import (
 from rich.markup import escape
 from distronomad.i18n import (
     t,
+    phase_label,
     get_current_language,
     set_current_language,
     HELP_MARKDOWN_TR,
@@ -437,6 +444,11 @@ class DistroNomadApp(App):
         if getattr(self, "current_restore_engine", None):
             try:
                 self.current_restore_engine.cleanup()
+            except Exception:
+                pass
+        for stale in getattr(self, "_stale_restore_engines", []):
+            try:
+                stale.cleanup()
             except Exception:
                 pass
 
@@ -2105,7 +2117,8 @@ class DistroNomadApp(App):
             self.notify(t("inc_preview_base_not_found", name=base_path.name), severity="error")
             return
 
-        pwd = self.query_one("#input-backup-password", Input).value.strip() or None
+        _raw_pwd = self.query_one("#input-backup-password", Input).value
+        pwd = _raw_pwd if _raw_pwd.strip() else None
         base_manifest = read_manifest_from_backup(base_path, password=pwd)
         if not base_manifest:
             self.notify(t("inc_preview_manifest_error"), severity="error")
@@ -2181,8 +2194,10 @@ class DistroNomadApp(App):
 
         use_smart_ignore = self.query_one("#chk-smart-ignore", Checkbox).value
         is_encrypt = self.query_one("#chk-encrypt-backup", Checkbox).value
-        password = self.query_one("#input-backup-password", Input).value.strip() if is_encrypt else None
-        confirm_password = self.query_one("#input-backup-password-confirm", Input).value.strip() if is_encrypt else None
+        raw_pwd = self.query_one("#input-backup-password", Input).value if is_encrypt else ""
+        raw_confirm = self.query_one("#input-backup-password-confirm", Input).value if is_encrypt else ""
+        password = raw_pwd if (is_encrypt and raw_pwd.strip()) else None
+        confirm_password = raw_confirm if (is_encrypt and raw_confirm.strip()) else None
 
         if is_encrypt:
             if not password:
@@ -2336,7 +2351,7 @@ class DistroNomadApp(App):
             pct = (update.processed_count / update.total_count) * 100
             progress.update(progress=pct, total=100)
 
-        log.write(f"[{update.phase.upper()}] {update.message}")
+        log.write(f"[{phase_label(update.phase)}] {update.message}")
 
     def _backup_finished(self, final_path: Path, skipped_files: Optional[List[dict]] = None) -> None:
         self._is_backing_up = False
@@ -2364,7 +2379,8 @@ class DistroNomadApp(App):
             chk_verify = self.query_one("#chk-verify-after-backup", Checkbox)
             if chk_verify and chk_verify.value:
                 self._is_verifying = True
-                pwd = self.query_one("#input-backup-password", Input).value.strip() or None
+                _raw_pwd = self.query_one("#input-backup-password", Input).value
+                pwd = _raw_pwd if _raw_pwd.strip() else None
                 log.write(f"[bold cyan]🔍 {t('verify_started', path=final_path.name)}[/bold cyan]")
                 self._run_verify_worker(final_path, pwd, target_log_id="#backup-log", target_progress_id="#backup-progress")
         except Exception:
@@ -2479,8 +2495,25 @@ class DistroNomadApp(App):
                 pkg.is_selected = True
 
             self.restore_manifest_configs = manifest.configs
+            src_fam = detect_distro_family(
+                manifest.system_info.distro_id if manifest.system_info else "",
+                manifest.system_info.distro_like if manifest.system_info else "",
+            )
+            tgt_fam = detect_distro_family(
+                self.system_info.distro_id if self.system_info else "",
+                self.system_info.distro_like if self.system_info else "",
+            )
+            is_cross_distro_restore = (src_fam != "unknown" and tgt_fam != "unknown" and src_fam != tgt_fam)
+            cross_distro_unselected: List[str] = []
+            cross_distro_shell_cfgs: List[str] = []
             for cfg in self.restore_manifest_configs:
-                cfg.is_selected = True
+                if is_cross_distro_restore and is_cross_distro_sensitive_config(cfg.rel_path):
+                    cfg.is_selected = False
+                    cross_distro_unselected.append(cfg.rel_path)
+                else:
+                    cfg.is_selected = True
+                    if is_cross_distro_restore and is_cross_distro_shell_config(cfg.rel_path):
+                        cross_distro_shell_cfgs.append(cfg.rel_path)
 
             self.restore_manifest_custom_paths = manifest.custom_paths
             for cp in self.restore_manifest_custom_paths:
@@ -2505,15 +2538,38 @@ class DistroNomadApp(App):
             # Donanım Profilini ve Sürücü Önerilerini Güncelle (Canlı Makine Taraması)
             self._update_hardware_driver_ui(manifest=manifest)
 
-            # Ev dışı yol kontrolü (custom/root)
+            # Ev dışı yol kontrolü (custom/root) — /home -> /var/home (Silverblue/Immutable) sembolik bağları dahil
             has_ext = False
             source_home = manifest.system_info.home_dir if manifest.system_info else None
+
+            def _is_under_source_home(path_obj: Path, src_home_str: str) -> bool:
+                src_home_p = Path(src_home_str)
+                try:
+                    path_obj.relative_to(src_home_p)
+                    return True
+                except ValueError:
+                    pass
+                try:
+                    path_obj.resolve().relative_to(src_home_p.resolve())
+                    return True
+                except (ValueError, OSError):
+                    pass
+                p_norm = str(path_obj)
+                h_norm = str(src_home_p)
+                if p_norm.startswith("/var/home/"):
+                    p_norm = p_norm[4:]
+                if h_norm.startswith("/var/home/"):
+                    h_norm = h_norm[4:]
+                try:
+                    Path(p_norm).relative_to(Path(h_norm))
+                    return True
+                except ValueError:
+                    return False
+
             for cp in manifest.custom_paths:
                 p_obj = Path(cp.path)
                 if source_home:
-                    try:
-                        p_obj.relative_to(source_home)
-                    except ValueError:
+                    if not _is_under_source_home(p_obj, source_home):
                         has_ext = True
                         break
                 else:
@@ -2532,6 +2588,14 @@ class DistroNomadApp(App):
             log.write(f"  • {t('restore_log_saved_apps', count=len(manifest.packages))}")
             log.write(f"  • {t('restore_log_saved_configs', count=len(manifest.configs))}")
             log.write(f"  • {t('restore_log_saved_paths', count=len(manifest.custom_paths))}")
+            if cross_distro_unselected:
+                log.write(
+                    f"  • [bold yellow]⚠ {escape(t('restore_log_cross_distro_configs_unselected', count=len(cross_distro_unselected), items=', '.join(cross_distro_unselected[:5])))}[/bold yellow]"
+                )
+            if cross_distro_shell_cfgs:
+                log.write(
+                    f"  • [yellow]ℹ {escape(t('restore_log_cross_distro_shell_notice', count=len(cross_distro_shell_cfgs), items=', '.join(cross_distro_shell_cfgs[:5])))}[/yellow]"
+                )
             if manifest.system_state_info:
                 ss = manifest.system_state_info
                 grps = ", ".join(ss.get("user_groups", [])) or "-"
@@ -2633,9 +2697,18 @@ class DistroNomadApp(App):
         self.push_screen(RollbackModal(tx_data), on_rollback_confirmed)
 
     def _check_sudo_passwordless(self) -> bool:
-        """Sudo'nun parolasız çalışıp çalışamayacağını kontrol eder."""
+        """Root oturumunda veya yetki yükseltme aracı parolasız çalışabiliyorsa True döner."""
+        if is_root():
+            return True
+        priv = detect_privilege_tool()
+        if priv == "doas":
+            try:
+                proc = subprocess.run(["doas", "-n", "true"], capture_output=True, timeout=3, env=clean_subprocess_env())
+                return proc.returncode == 0
+            except Exception:
+                return False
         try:
-            proc = subprocess.run(["sudo", "-n", "true"], capture_output=True, timeout=3)
+            proc = subprocess.run(["sudo", "-n", "true"], capture_output=True, timeout=3, env=clean_subprocess_env())
             return proc.returncode == 0
         except Exception:
             return False
@@ -2794,6 +2867,13 @@ class DistroNomadApp(App):
         pwd = old_engine.password if old_engine else None
         cached_manifest = old_engine.manifest if old_engine else None
 
+        if old_engine is not None:
+            stale_list = getattr(self, "_stale_restore_engines", None)
+            if stale_list is None:
+                stale_list = []
+                self._stale_restore_engines = stale_list
+            stale_list.append(old_engine)
+
         # Kullanıcının en son seçtiği yedek ve seçeneklerle oluşturulmuş güncel RestoreEngine
         engine = RestoreEngine(backup_path=p, password=pwd)
         engine.manifest = cached_manifest
@@ -2836,7 +2916,7 @@ class DistroNomadApp(App):
             pct = (update.processed_count / update.total_count) * 100
             progress.update(progress=pct, total=100)
 
-        log.write(f"[{update.phase.upper()}] {update.message}")
+        log.write(f"[{phase_label(update.phase)}] {update.message}")
 
     def _restore_failed(self, error_msg: str) -> None:
         """Geri yükleme hatayla bittiğinde arayüzü toparlar ve hatayı gösterir (uygulama çökmez)."""

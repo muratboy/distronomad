@@ -139,8 +139,10 @@ def test_backup_with_smart_ignore(mock_env):
 
 def test_aes256_encryption_and_decryption(tmp_path):
     """AES-256 PBKDF2 şifreleme ve çözme döngüsünü test eder."""
+    import gzip
     secret_file = tmp_path / "confidential.tar.gz"
-    secret_file.write_text("Çok gizli SSH ve cüzdan anahtarları!", encoding="utf-8")
+    # Çözme, çıktının arşiv imzası taşıdığını da denetler: içerik gerçek bir gzip akışıdır
+    secret_file.write_bytes(gzip.compress("Çok gizli SSH ve cüzdan anahtarları!".encode("utf-8")))
 
     pwd = "UltraSecurePassword123!"
     enc_path = encrypt_archive(secret_file, None, password=pwd)
@@ -159,7 +161,7 @@ def test_aes256_encryption_and_decryption(tmp_path):
     decrypt_archive(enc_path, dec_success_path, password=pwd)
 
     assert dec_success_path.exists()
-    assert dec_success_path.read_text(encoding="utf-8") == "Çok gizli SSH ve cüzdan anahtarları!"
+    assert gzip.decompress(dec_success_path.read_bytes()).decode("utf-8") == "Çok gizli SSH ve cüzdan anahtarları!"
 
 
 def test_encrypted_backup_and_restore_cycle(mock_env):

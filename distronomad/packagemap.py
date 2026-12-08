@@ -192,7 +192,7 @@ load_package_mappings()
 
 
 def detect_distro_family(distro_id: str, distro_like: Any = "") -> str:
-    """Dağıtım kimliğini ana Linux ailesine (arch, debian, fedora, suse, alpine) indirger."""
+    """Dağıtım kimliğini ana Linux ailesine (arch, debian, fedora, suse, alpine, void, gentoo, nixos) indirger."""
     d_id = str(distro_id or "").lower()
     if isinstance(distro_like, list):
         d_like = " ".join(str(x) for x in distro_like).lower()
@@ -201,18 +201,71 @@ def detect_distro_family(distro_id: str, distro_like: Any = "") -> str:
 
     combined = f"{d_id} {d_like}"
 
-    if any(k in combined for k in ["arch", "cachyos", "manjaro", "endeavouros", "artix", "garuda"]):
+    if any(k in combined for k in [
+        "arch", "cachyos", "manjaro", "endeavouros", "artix", "garuda",
+        "archbang", "arco", "rebornos", "archcraft", "steamos",
+    ]):
         return "arch"
-    if any(k in combined for k in ["debian", "ubuntu", "pop", "mint", "elementary", "kali", "raspbian"]):
+    if any(k in combined for k in [
+        "debian", "ubuntu", "pop", "mint", "elementary", "kali", "raspbian",
+        "pardus", "devuan", "mx", "zorin", "deepin", "parrot", "tails", "antix", "lmde",
+    ]):
         return "debian"
-    if any(k in combined for k in ["fedora", "rhel", "centos", "rocky", "almalinux", "nobara"]):
+    if any(k in combined for k in [
+        "fedora", "rhel", "centos", "rocky", "almalinux", "nobara",
+        "bazzite", "silverblue", "kinoite", "sericea", "bluefin", "aurora", "ultramarine",
+    ]):
         return "fedora"
-    if any(k in combined for k in ["suse", "opensuse", "tumbleweed", "leap"]):
+    if any(k in combined for k in [
+        "suse", "opensuse", "tumbleweed", "leap", "aeon", "kalpa", "microos", "slowroll",
+    ]):
         return "suse"
-    if "alpine" in combined:
+    if any(k in combined for k in ["alpine", "postmarketos"]):
         return "alpine"
+    if "void" in combined:
+        return "void"
+    if any(k in combined for k in ["gentoo", "funtoo", "calculate"]):
+        return "gentoo"
+    if "nixos" in combined:
+        return "nixos"
 
     return "unknown"
+
+
+_DISTRO_SPECIFIC_EXACT = frozenset({
+    "base", "base-files", "glibc", "musl", "systemd", "systemd-sysvcompat",
+    "linux", "linux-lts", "linux-zen", "linux-hardened", "linux-headers",
+    "linux-lts-headers", "linux-zen-headers", "linux-hardened-headers",
+    "kernel", "kernel-core", "kernel-modules", "kernel-devel", "kernel-default",
+    "mkinitcpio", "dracut", "initramfs-tools", "grub", "efibootmgr", "refind", "limine",
+    "os-prober", "yay", "yay-bin", "paru", "paru-bin", "octopi", "reflector",
+    "pacman", "pacman-contrib", "apt", "dpkg", "dnf", "dnf5", "rpm", "zypper", "apk-tools",
+    "ubuntu-minimal", "ubuntu-standard", "ubuntu-desktop", "ubuntu-desktop-minimal",
+    "debian-archive-keyring", "ubuntu-keyring", "archlinux-keyring",
+})
+
+_DISTRO_SPECIFIC_PREFIXES = (
+    "linux-cachyos", "linux-image-", "linux-headers-", "linux-modules-",
+    "linux-firmware-", "kernel-modules-", "kernel-default-",
+    "mkinitcpio-", "dracut-", "initramfs-tools-", "grub-", "grub2-", "systemd-boot",
+    "cachyos-", "archlinux-", "manjaro-", "endeavouros-", "garuda-", "artix-",
+    "pardus-", "ubuntu-desktop-", "mint-", "linuxmint-", "pop-desktop", "pop-os-",
+    "fedora-release", "opensuse-", "suse-", "alpine-base", "alpine-conf",
+    "pamac-", "mhwd", "chwd", "shim-signed", "mokutil",
+)
+
+
+def is_distro_specific_system_package(pkg_name: str, src_family: str = "") -> bool:
+    """
+    Farklı dağıtım aileleri arasında taşınmaması gereken çekirdek, önyükleyici,
+    initramfs, paket yöneticisi ve dağıtıma özgü üst paketleri tanımlar.
+    """
+    low = (pkg_name or "").strip().lower()
+    if not low:
+        return False
+    if low in _DISTRO_SPECIFIC_EXACT:
+        return True
+    return low.startswith(_DISTRO_SPECIFIC_PREFIXES)
 
 
 def translate_package(source_pkg: str, source_family: str, target_family: str, fallback_to_source: bool = True) -> Optional[str]:
@@ -300,6 +353,8 @@ def get_install_command(manager: str, packages: List[str]) -> Tuple[List[str], s
         return (["sudo", "dnf", "install", "-y", "--"] + valid_pkgs, t("pm_desc_dnf"))
     elif mgr in ["zypper"]:
         return (["sudo", "zypper", "install", "-y", "--"] + valid_pkgs, t("pm_desc_zypper"))
+    elif mgr in ["apk"]:
+        return (["sudo", "apk", "add", "--"] + valid_pkgs, t("pm_desc_apk"))
     elif mgr in ["flatpak"]:
         return (["flatpak", "install", "-y", "flathub", "--"] + valid_pkgs, t("pm_desc_flatpak"))
     elif mgr in ["snap"]:

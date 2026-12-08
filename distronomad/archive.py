@@ -11,14 +11,25 @@ import json
 import gzip
 import shutil
 import tarfile
+import threading
 import subprocess
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Optional, Union, Any, Iterator
+from typing import Optional, Union, Any, Iterator, Tuple
 
 from distronomad.models import BackupManifest
-from distronomad.crypto import is_encrypted_file
+from distronomad.crypto import (
+    is_encrypted_file,
+    looks_like_archive,
+    is_bad_password_stderr,
+    password_candidates,
+    ARCHIVE_HEADER_PROBE_BYTES,
+    ZSTD_MAGIC,
+    GZIP_MAGIC,
+    TAR_MAGIC_OFFSET,
+)
 from distronomad.i18n import t
+from distronomad.sysutil import clean_subprocess_env
 
 
 RUNTIME_SOCKET_NAMES = frozenset({
@@ -36,6 +47,7 @@ class PrefixReader(io.RawIOBase):
         self.prefix = prefix
         self.stream = stream
         self.pos = 0
+        self.eof_reached = False
 
     def readable(self) -> bool:
         return True
@@ -50,6 +62,8 @@ class PrefixReader(io.RawIOBase):
             if n == len(b):
                 return n
         m = self.stream.readinto(memoryview(b)[n:])
+        if not m:
+            self.eof_reached = True
         return n + (m or 0)
 
 
@@ -185,14 +199,23 @@ def extract_tar_archive(
     fmt = (archive_format or "").lower()
 
     is_zstd = False
+    is_gzip = False
     try:
         with open(p, "rb") as f:
-            if f.read(4) == b"\x28\xb5\x2f\xfd":
+            head4 = f.read(4)
+            if head4 == ZSTD_MAGIC:
                 is_zstd = True
+            elif head4.startswith(b"\x1f\x8b"):
+                is_gzip = True
     except Exception:
         pass
 
-    if fmt == "tar.zst" or str_path.endswith(".tar.zst") or is_zstd:
+    # Gerçek dosya imzası (magic bytes) dosya uzantısından önceliklidir:
+    # ör. kaynakta zstandard yokken gzip içerik .tar.zst adıyla yazılmışsa gzip olarak açılır.
+    if is_gzip:
+        with tarfile.open(p, "r:gz") as tar:
+            safe_tar_extract(tar, target)
+    elif is_zstd or fmt == "tar.zst" or str_path.endswith(".tar.zst"):
         try:
             import zstandard as zstd
             dctx = zstd.ZstdDecompressor()
@@ -205,7 +228,8 @@ def extract_tar_archive(
             if shutil.which("tar") and shutil.which("zstd"):
                 subprocess.run(
                     ["tar", "--zstd", "--overwrite", "-xf", str(p), "-C", str(target)],
-                    check=True
+                    check=True,
+                    env=clean_subprocess_env(),
                 )
                 return
             raise RuntimeError(t("archive_err_zstd_required"))
@@ -216,6 +240,85 @@ def extract_tar_archive(
             safe_tar_extract(tar, target)
     else:
         raise ValueError(t("archive_err_unsupported_format", path=str(p)))
+
+
+def _spawn_openssl_decrypt_stream(p: Path, password: str) -> Tuple[subprocess.Popen, bytes]:
+    """OpenSSL çözme akışını başlatır ve başlık imzasını doğrular."""
+    cmd = [
+        "openssl", "enc", "-d", "-aes-256-cbc",
+        "-pbkdf2", "-iter", "100000",
+        "-md", "sha256",
+        "-in", str(p),
+        "-pass", "stdin"
+    ]
+    proc = subprocess.Popen(
+        cmd,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=clean_subprocess_env(),
+    )
+    try:
+        if proc.stdin:
+            proc.stdin.write(password.encode("utf-8") + b"\n")
+            proc.stdin.close()
+    except Exception as e:
+        try:
+            proc.terminate()
+            proc.wait(timeout=1)
+        except Exception:
+            pass
+        raise ValueError(t("archive_err_decrypt_init_failed", error=str(e)))
+
+    magic = proc.stdout.read(4) if proc.stdout else b""
+    if not magic:
+        proc.wait()
+        err_msg = ""
+        if proc.stderr:
+            err_msg = proc.stderr.read().decode("utf-8", errors="replace").strip()
+        if is_bad_password_stderr(err_msg):
+            raise ValueError(t("archive_err_bad_password_or_corrupt"))
+        raise RuntimeError(t("archive_err_empty_decrypt_output", error=err_msg))
+
+    # Yanlış parola bazen geçerli dolgu üretir ve openssl hata vermez; çıkan baytlar arşiv imzası taşımıyorsa
+    # (düz tar'da imza 257. bayttadır, bu yüzden gerekirse ilk blok okunur) parola hatalıdır.
+    head = magic
+    if not looks_like_archive(head) and proc.stdout:
+        head += proc.stdout.read(ARCHIVE_HEADER_PROBE_BYTES - len(head))
+    if not looks_like_archive(head):
+        try:
+            if proc.stdout:
+                proc.stdout.close()
+            proc.terminate()
+            proc.wait(timeout=1)
+        except Exception:
+            pass
+        raise ValueError(t("archive_err_bad_password_or_corrupt"))
+
+    return proc, head
+
+
+def _terminate_proc_quietly(proc: subprocess.Popen) -> None:
+    """Erken sonlandırılan akışta alt süreci temiz biçimde kapatır."""
+    try:
+        if proc.stdout:
+            proc.stdout.close()
+    except Exception:
+        pass
+    try:
+        if proc.stdin:
+            proc.stdin.close()
+    except Exception:
+        pass
+    try:
+        proc.terminate()
+        proc.wait(timeout=2)
+    except Exception:
+        try:
+            proc.kill()
+            proc.wait(timeout=1)
+        except Exception:
+            pass
 
 
 @contextmanager
@@ -233,9 +336,13 @@ def open_archive_stream(
         raise FileNotFoundError(t("archive_err_file_not_found", path=str(p)))
 
     proc: Optional[subprocess.Popen] = None
+    zstd_proc: Optional[subprocess.Popen] = None
+    zstd_pump_thread: Optional[threading.Thread] = None
+    prefix_reader: Optional[PrefixReader] = None
     file_handle: Optional[io.BufferedReader] = None
     decomp_stream: Any = None
     raw_stream: Any = None
+    consumer_raised = False
 
     try:
         if is_encrypted_file(p):
@@ -244,59 +351,92 @@ def open_archive_stream(
             if not shutil.which("openssl"):
                 raise RuntimeError(t("archive_err_openssl_required"))
 
-            cmd = [
-                "openssl", "enc", "-d", "-aes-256-cbc",
-                "-pbkdf2", "-iter", "100000",
-                "-in", str(p),
-                "-pass", "stdin"
-            ]
-            proc = subprocess.Popen(
-                cmd,
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE
-            )
-            try:
-                if proc.stdin:
-                    proc.stdin.write(password.encode("utf-8") + b"\n")
-                    proc.stdin.close()
-            except Exception as e:
-                raise ValueError(t("archive_err_decrypt_init_failed", error=str(e)))
+            last_val_err: Optional[ValueError] = None
+            head = b""
+            for cand_pwd in password_candidates(password):
+                try:
+                    proc, head = _spawn_openssl_decrypt_stream(p, cand_pwd)
+                    last_val_err = None
+                    break
+                except ValueError as ve:
+                    last_val_err = ve
+            if last_val_err is not None:
+                raise last_val_err
 
-            magic = proc.stdout.read(4) if proc.stdout else b""
-            if not magic:
-                proc.wait()
-                err_msg = ""
-                if proc.stderr:
-                    err_msg = proc.stderr.read().decode("utf-8", errors="replace")
-                if "bad decrypt" in err_msg.lower() or "error" in err_msg.lower():
-                    raise ValueError(t("archive_err_bad_password_or_corrupt"))
-                raise RuntimeError(t("archive_err_empty_decrypt_output", error=err_msg.strip()))
-
-            raw_stream = io.BufferedReader(PrefixReader(magic, proc.stdout))
+            magic = head[:4]
+            prefix_reader = PrefixReader(head, proc.stdout)
+            raw_stream = io.BufferedReader(prefix_reader)
         else:
             file_handle = open(p, "rb")
-            magic = file_handle.read(4)
+            head = file_handle.read(ARCHIVE_HEADER_PROBE_BYTES)
+            magic = head[:4]
             file_handle.seek(0)
             raw_stream = file_handle
 
+        # Gerçek bayt imzası (magic) uzantıdan önceliklidir
         str_path = str(p).lower()
-        is_zstd = (magic == b"\x28\xb5\x2f\xfd" or ".tar.zst" in str_path or ".zst" in str_path)
-        is_gzip = (magic.startswith(b"\x1f\x8b") or ".tar.gz" in str_path or ".tgz" in str_path)
+        if magic.startswith(ZSTD_MAGIC):
+            stream_kind = "zstd"
+        elif magic.startswith(b"\x1f\x8b"):
+            stream_kind = "gzip"
+        elif head[TAR_MAGIC_OFFSET:TAR_MAGIC_OFFSET + 5] == b"ustar":
+            stream_kind = "tar"
+        elif ".tar.zst" in str_path or ".zst" in str_path:
+            stream_kind = "zstd"
+        elif ".tar.gz" in str_path or ".tgz" in str_path:
+            stream_kind = "gzip"
+        else:
+            stream_kind = "tar"
 
-        if is_zstd:
+        if stream_kind == "zstd":
             try:
                 import zstandard as zstd
                 dctx = zstd.ZstdDecompressor()
                 decomp_stream = dctx.stream_reader(raw_stream)
             except ImportError:
-                raise RuntimeError(t("archive_err_zstd_not_installed"))
-        elif is_gzip:
+                if shutil.which("zstd"):
+                    zstd_proc = subprocess.Popen(
+                        ["zstd", "-dc"],
+                        stdin=subprocess.PIPE,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        env=clean_subprocess_env(),
+                    )
+                    src_for_pump = raw_stream
+                    z_in = zstd_proc.stdin
+
+                    def _pump_to_zstd() -> None:
+                        try:
+                            while True:
+                                chunk = src_for_pump.read(65536)
+                                if not chunk:
+                                    break
+                                if z_in:
+                                    z_in.write(chunk)
+                        except (BrokenPipeError, OSError, ValueError):
+                            pass
+                        finally:
+                            try:
+                                if z_in:
+                                    z_in.close()
+                            except Exception:
+                                pass
+
+                    zstd_pump_thread = threading.Thread(target=_pump_to_zstd, daemon=True)
+                    zstd_pump_thread.start()
+                    decomp_stream = zstd_proc.stdout
+                else:
+                    raise RuntimeError(t("archive_err_zstd_not_installed"))
+        elif stream_kind == "gzip":
             decomp_stream = gzip.GzipFile(fileobj=raw_stream, mode="rb")
         else:
             decomp_stream = raw_stream
 
-        yield decomp_stream
+        try:
+            yield decomp_stream
+        except BaseException:
+            consumer_raised = True
+            raise
 
     finally:
         if decomp_stream is not None and hasattr(decomp_stream, "close") and decomp_stream is not raw_stream:
@@ -304,36 +444,47 @@ def open_archive_stream(
                 decomp_stream.close()
             except Exception:
                 pass
+        if zstd_proc is not None:
+            _terminate_proc_quietly(zstd_proc)
+            if zstd_pump_thread is not None:
+                zstd_pump_thread.join(timeout=2)
         if file_handle:
             try:
                 file_handle.close()
             except Exception:
                 pass
         if proc:
-            try:
-                if proc.stdout:
-                    proc.stdout.close()
-                proc.wait(timeout=2)
-            except Exception:
+            # Tüketici akışı sonuna kadar okumadan erken kapattıysa (ör. read_manifest_from_backup
+            # ilk 512 bayttaki manifest.json'u okuyup çıktıysa) borunun kapanması nedeniyle OpenSSL
+            # sıfırdan farklı kod ve "error writing output file" döndürür; bu parola hatası değildir.
+            read_to_eof = bool(prefix_reader and prefix_reader.eof_reached)
+            if not read_to_eof or consumer_raised:
+                _terminate_proc_quietly(proc)
+            else:
                 try:
-                    proc.terminate()
-                    proc.wait(timeout=1)
+                    if proc.stdout:
+                        proc.stdout.close()
+                    proc.wait(timeout=5)
                 except Exception:
-                    pass
-            if proc.returncode is not None and proc.returncode != 0:
-                err_text = ""
-                try:
-                    if proc.stderr:
-                        err_text = proc.stderr.read().decode("utf-8", errors="replace").lower()
-                except Exception:
-                    pass
-                if "bad decrypt" in err_text or "error" in err_text:
-                    raise ValueError(t("archive_err_bad_password_or_corrupt"))
+                    _terminate_proc_quietly(proc)
+                if proc.returncode is not None and proc.returncode != 0:
+                    err_text = ""
+                    try:
+                        if proc.stderr:
+                            err_text = proc.stderr.read().decode("utf-8", errors="replace").strip()
+                    except Exception:
+                        pass
+                    if is_bad_password_stderr(err_text):
+                        raise ValueError(t("archive_err_bad_password_or_corrupt"))
+                    if err_text:
+                        raise RuntimeError(t("crypto_err_decryption_failed", error=err_text))
 
 
 def read_manifest_from_backup(
     backup_path: Optional[Union[Path, str]],
-    password: Optional[str] = None
+    password: Optional[str] = None,
+    *,
+    raise_on_crypto_error: bool = False,
 ) -> Optional[BackupManifest]:
     """Herhangi bir yedek arşivinden (.tar.zst, .tar.gz, .tar, şifreli .enc) veya dizininden manifest.json dosyasını okur."""
     if not backup_path:
@@ -364,6 +515,10 @@ def read_manifest_from_backup(
                         if f:
                             data = json.loads(f.read().decode("utf-8", errors="surrogateescape"))
                             return BackupManifest.from_dict(data)
+    except (ValueError, RuntimeError):
+        if raise_on_crypto_error and is_encrypted_file(p):
+            raise
+        return None
     except Exception:
         return None
 
